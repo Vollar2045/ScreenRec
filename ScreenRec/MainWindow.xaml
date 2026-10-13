@@ -15,6 +15,9 @@
             <TextBlock x:Name="StatusText" Margin="20,0,0,0"
                VerticalAlignment="Center" FontSize="14"
                Text="Инициализация..."/>
+            <Button x:Name="SettingsBtn" Content="Настройки"
+            Width="120" Height="32" Margin="10,0,0,0"
+            Click="SettingsBtn_Click"/>
         </StackPanel>
 
         <Border Grid.Row="1" Background="Black" Margin="10">

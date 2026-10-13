@@ -1,4 +1,6 @@
-﻿using NAudio.MediaFoundation;
+﻿using NAudio.CoreAudioApi;
+using NAudio.MediaFoundation;
+using NAudio.Wave;
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -39,6 +41,9 @@ namespace ScreenRec
 
         private const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
 
+        // --- Общие поля ---
+        private AppSettings _settings = new AppSettings();
+
         // --- Поля захвата ---
         private Direct3D11CaptureFramePool? _framePool;
         private GraphicsCaptureSession? _session;
@@ -49,18 +54,23 @@ namespace ScreenRec
         private int _frameCount = 0;
         private bool _isRecording = false;
 
-        // --- Поля Media Foundation ---
+        // --- Media Foundation (видео) ---
         private IMFSinkWriter? _sinkWriter;
-        private int _streamIndex;
-        private long _frameDuration = 10_000_000 / 30; // 30 FPS
+        private int _streamIndex = -1;
+        private long _frameDuration = 10_000_000 / 30;
         private string? _outputFilePath;
-        private int _videoWidth;    // реальное разрешение экрана
+        private int _videoWidth;
         private int _videoHeight;
-        private int _encodedWidth;  // разрешение, в котором пишем (<= 1920x1080)
+        private int _encodedWidth;
         private int _encodedHeight;
         private long _recordedFrameCount = 0;
 
-        // --- Флаги для отладки ---
+        // --- Media Foundation (аудио) ---
+        private WasapiCapture? _micCapture;
+        private int _audioStreamIndex = -1;
+        private long _audioSampleCount = 0;
+
+        // --- Флаги ---
         private bool _mfInitialized = false;
 
         public MainWindow()
@@ -71,7 +81,6 @@ namespace ScreenRec
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            // Инициализация Media Foundation
             try
             {
                 MediaFactory.MFStartup();
@@ -86,33 +95,26 @@ namespace ScreenRec
             await StartPreview();
         }
 
-        // --- Инициализация предпросмотра ---
+        // --- Предпросмотр ---
 
         private async System.Threading.Tasks.Task StartPreview()
         {
             if (!GraphicsCaptureSession.IsSupported())
             {
-                MessageBox.Show("Захват экрана не поддерживается на этом устройстве.");
-                StatusText.Text = "Захват экрана не поддерживается";
+                MessageBox.Show("Захват экрана не поддерживается.");
                 return;
             }
 
             var creationFlags = DeviceCreationFlags.BgraSupport;
             var result = D3D11.D3D11CreateDevice(
-                null,
-                Vortice.Direct3D.DriverType.Hardware,
-                creationFlags,
-                null,
-                out _nativeDevice);
+                null, Vortice.Direct3D.DriverType.Hardware,
+                creationFlags, null, out _nativeDevice);
 
             if (result.Failure || _nativeDevice == null)
             {
                 result = D3D11.D3D11CreateDevice(
-                    null,
-                    Vortice.Direct3D.DriverType.Warp,
-                    creationFlags,
-                    null,
-                    out _nativeDevice);
+                    null, Vortice.Direct3D.DriverType.Warp,
+                    creationFlags, null, out _nativeDevice);
 
                 if (result.Failure || _nativeDevice == null)
                 {
@@ -152,6 +154,17 @@ namespace ScreenRec
             StatusText.Text = "Предпросмотр активен";
         }
 
+        private void SettingsBtn_Click(object sender, RoutedEventArgs e)
+        {
+            var settingsWindow = new SettingsWindow(_settings) { Owner = this };
+
+            if (settingsWindow.ShowDialog() == true)
+            {
+                _settings = settingsWindow.Result;
+                StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
+            }
+        }
+
         // --- Управление записью ---
 
         private void RecordBtn_Click(object sender, RoutedEventArgs e)
@@ -172,7 +185,7 @@ namespace ScreenRec
 
             try
             {
-                // 1. Создаём путь
+                // 1. Путь
                 string videoFolder = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
                     "ScreenRec");
@@ -180,69 +193,114 @@ namespace ScreenRec
                 string fileName = $"recording_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
                 _outputFilePath = Path.Combine(videoFolder, fileName);
 
-                // 2. Размеры: реальное разрешение экрана и разрешение кодирования
+                // 2. Размеры
                 _videoWidth = _stagingHelper.Width;
                 _videoHeight = _stagingHelper.Height;
-                _encodedWidth = Math.Min(_videoWidth, 1920);
-                _encodedHeight = Math.Min(_videoHeight, 1080);
+                _encodedWidth = Math.Min(_videoWidth, 1920) & ~1;
+                _encodedHeight = Math.Min(_videoHeight, 1080) & ~1;
 
-                // Выравниваем по чётным (H.264 требует чётных размеров)
-                _encodedWidth &= ~1;
-                _encodedHeight &= ~1;
-
-                // 3. Создаём SinkWriter с разрешением аппаратных трансформов
+                // 3. SinkWriter
                 using (var attributes = MediaFactory.MFCreateAttributes(1))
                 {
                     attributes.Set(MediaFoundationAttributes.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
                     _sinkWriter = MediaFactory.MFCreateSinkWriterFromURL(_outputFilePath, null, attributes);
                 }
 
-                // 4. Настраиваем выходной тип (H.264)
+                // ============================================================
+                // ШАГ A: Добавляем ОБА потока (AddStream) — сначала видео, потом аудио
+                // ============================================================
+
+                // A.1: Видео-поток
                 using (var mediaTypeOut = MediaFactory.MFCreateMediaType())
                 {
                     mediaTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.H264);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.AvgBitrate, 8_000_000);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-
-                    // Используем специальные функции для размеров и частоты
                     MediaFactory.MFSetAttributeSize(mediaTypeOut, MediaTypeAttributeKeys.FrameSize, (uint)_encodedWidth, (uint)_encodedHeight);
                     MediaFactory.MFSetAttributeRatio(mediaTypeOut, MediaTypeAttributeKeys.FrameRate, 30, 1);
                     MediaFactory.MFSetAttributeRatio(mediaTypeOut, MediaTypeAttributeKeys.PixelAspectRatio, 1, 1);
 
-                    try
-                    {
-                        mediaTypeOut.Set(MediaTypeAttributeKeys.Mpeg2Profile, (uint)100);
-                    }
+                    try { mediaTypeOut.Set(MediaTypeAttributeKeys.Mpeg2Profile, (uint)100); }
                     catch { }
 
                     _streamIndex = _sinkWriter.AddStream(mediaTypeOut);
                 }
 
-                // 5. Настраиваем входной тип (BGRA)
+                // A.2: Аудио-поток (только если выбран микрофон)
+                bool needAudio = _settings.AudioMode == AudioMode.Microphone;
+
+                if (needAudio)
+                {
+                    using (var audioTypeOut = MediaFactory.MFCreateMediaType())
+                    {
+                        audioTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
+                        // MFAudioFormat_AAC — числовой GUID
+                        audioTypeOut.Set(MediaTypeAttributeKeys.Subtype, new Guid("00001610-0000-0010-8000-00AA00389B71"));
+                        audioTypeOut.Set(MediaTypeAttributeKeys.AudioNumChannels, 2);
+                        audioTypeOut.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, 44100);
+                        audioTypeOut.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16);
+                        audioTypeOut.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, 24000); // примерный битрейт AAC
+                        audioTypeOut.Set(MediaTypeAttributeKeys.AllSamplesIndependent, 0);
+
+                        _audioStreamIndex = _sinkWriter.AddStream(audioTypeOut);
+                    }
+                }
+
+                // ============================================================
+                // ШАГ B: Настраиваем входные типы (SetInputMediaType)
+                // ============================================================
+
+                // B.1: Видео входной тип
                 using (var mediaTypeIn = MediaFactory.MFCreateMediaType())
                 {
                     mediaTypeIn.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
                     mediaTypeIn.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.Argb32);
                     mediaTypeIn.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-
-                    // Тоже используем функции для размеров и частоты
                     MediaFactory.MFSetAttributeSize(mediaTypeIn, MediaTypeAttributeKeys.FrameSize, (uint)_videoWidth, (uint)_videoHeight);
                     MediaFactory.MFSetAttributeRatio(mediaTypeIn, MediaTypeAttributeKeys.FrameRate, 30, 1);
                     MediaFactory.MFSetAttributeRatio(mediaTypeIn, MediaTypeAttributeKeys.PixelAspectRatio, 1, 1);
-
                     mediaTypeIn.Set(MediaTypeAttributeKeys.DefaultStride, _videoWidth * 4);
 
                     _sinkWriter.SetInputMediaType(_streamIndex, mediaTypeIn, null);
                 }
 
-                // 6. Начинаем писать
+                // B.2: Аудио входной тип
+                if (needAudio)
+                {
+                    using (var audioTypeIn = MediaFactory.MFCreateMediaType())
+                    {
+                        audioTypeIn.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
+                        // MFAudioFormat_PCM — числовой GUID
+                        audioTypeIn.Set(MediaTypeAttributeKeys.Subtype, new Guid("00000001-0000-0010-8000-00AA00389B71"));
+                        audioTypeIn.Set(MediaTypeAttributeKeys.AudioNumChannels, 2);
+                        audioTypeIn.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, 44100);
+                        audioTypeIn.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16);
+                        audioTypeIn.Set(MediaTypeAttributeKeys.AudioBlockAlignment, 4);
+                        audioTypeIn.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, 176400);
+                        audioTypeIn.Set(MediaTypeAttributeKeys.AllSamplesIndependent, 1);
+
+                        _sinkWriter.SetInputMediaType(_audioStreamIndex, audioTypeIn, null);
+                    }
+
+                    // Запускаем захват микрофона
+                    _micCapture = new WasapiCapture();
+                    _micCapture.WaveFormat = new WaveFormat(44100, 16, 2);
+                    _micCapture.DataAvailable += OnMicDataAvailable;
+                    _audioSampleCount = 0;
+                    _micCapture.StartRecording();
+                }
+
+                // ============================================================
+                // ШАГ C: Запуск
+                // ============================================================
+
                 _sinkWriter.BeginWriting();
                 _recordedFrameCount = 0;
 
                 _isRecording = true;
                 RecordBtn.Content = "Остановить запись";
-                StatusText.Text = $"● Запись в {fileName} ({_encodedWidth}x{_encodedHeight})";
+                StatusText.Text = $"● Запись в {fileName}";
 
                 if (_session != null)
                 {
@@ -253,13 +311,56 @@ namespace ScreenRec
             {
                 MessageBox.Show(
                     $"Ошибка инициализации записи: {ex.Message}\n\n" +
-                    $"Разрешение экрана: {_videoWidth}x{_videoHeight}\n" +
-                    $"Разрешение кодирования: {_encodedWidth}x{_encodedHeight}\n\n" +
+                    $"Разрешение: {_videoWidth}x{_videoHeight} -> {_encodedWidth}x{_encodedHeight}\n\n" +
                     $"{ex.StackTrace}");
 
+                CleanupAudio();
                 CleanupSinkWriter();
                 _isRecording = false;
             }
+        }
+
+        // --- Обработчик микрофона ---
+
+        private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
+        {
+            if (!_isRecording || _sinkWriter == null || e.BytesRecorded == 0)
+                return;
+
+            try
+            {
+                using var mediaBuffer = MediaFactory.MFCreateMemoryBuffer(e.BytesRecorded);
+                mediaBuffer.Lock(out IntPtr destPtr, out _, out _);
+                Marshal.Copy(e.Buffer, 0, destPtr, e.BytesRecorded);
+                mediaBuffer.Unlock();
+                mediaBuffer.CurrentLength = e.BytesRecorded;
+
+                using var sample = MediaFactory.MFCreateSample();
+                sample.AddBuffer(mediaBuffer);
+
+                long sampleDuration = 10_000_000L * e.BytesRecorded / (44100L * 4);
+                sample.SampleTime = _audioSampleCount * sampleDuration;
+                sample.SampleDuration = sampleDuration;
+
+                _sinkWriter.WriteSample(_audioStreamIndex, sample);
+                _audioSampleCount++;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Ошибка записи аудио: {ex.Message}");
+            }
+        }
+
+        private void CleanupAudio()
+        {
+            if (_micCapture != null)
+            {
+                try { _micCapture.StopRecording(); } catch { }
+                _micCapture.DataAvailable -= OnMicDataAvailable;
+                try { _micCapture.Dispose(); } catch { }
+                _micCapture = null;
+            }
+            _audioStreamIndex = -1;
         }
 
         private void StopRecording()
@@ -275,14 +376,10 @@ namespace ScreenRec
                 try { _session.IsBorderRequired = false; } catch { }
             }
 
-            try
-            {
-                _sinkWriter?.Finalize();
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Ошибка финализации: {ex.Message}");
-            }
+            CleanupAudio();
+
+            try { _sinkWriter?.Finalize(); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Ошибка финализации: {ex.Message}"); }
 
             CleanupSinkWriter();
             StatusText.Text = $"Файл сохранён: {_outputFilePath}";
@@ -290,9 +387,9 @@ namespace ScreenRec
 
         private void CleanupSinkWriter()
         {
-            try { _sinkWriter?.Dispose(); }
-            catch { }
+            try { _sinkWriter?.Dispose(); } catch { }
             _sinkWriter = null;
+            _streamIndex = -1;
         }
 
         // --- Обработка кадров ---
@@ -316,7 +413,6 @@ namespace ScreenRec
                     frame.ContentSize.Height);
             }
 
-            // Предпросмотр
             if (_frameCount % 3 == 0)
             {
                 var bitmap = _stagingHelper.CopyToBitmap(surface);
@@ -331,7 +427,6 @@ namespace ScreenRec
                 }
             }
 
-            // Запись
             if (_isRecording && _sinkWriter != null)
             {
                 try
@@ -348,21 +443,15 @@ namespace ScreenRec
 
         private void WriteFrameToSink(Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface surface)
         {
-            // Получаем ID3D11Texture2D из surface
             var access = surface.As<IDirect3DDxgiInterfaceAccess>();
             var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
             using var texture = new ID3D11Texture2D(texturePtr);
 
-            // Создаём DXGI-буфер из текстуры (без копирования на CPU)
             using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(
-                typeof(ID3D11Texture2D).GUID,
-                texture,
-                0,
-                false);
+                typeof(ID3D11Texture2D).GUID, texture, 0, false);
 
             buffer.CurrentLength = buffer.MaxLength;
 
-            // Создаём IMFSample
             using var sample = MediaFactory.MFCreateSample();
             sample.AddBuffer(buffer);
 
@@ -373,19 +462,19 @@ namespace ScreenRec
             _sinkWriter!.WriteSample(_streamIndex, sample);
         }
 
-        // --- Утилиты ---
-
         private static long PackLong(int high, int low)
         {
             return ((long)high << 32) | (uint)low;
         }
 
-        // --- Остановка при закрытии ---
+        // --- Закрытие ---
 
         protected override void OnClosed(EventArgs e)
         {
             if (_isRecording)
                 StopRecording();
+
+            CleanupAudio();
 
             _session?.Dispose();
             _session = null;
@@ -403,7 +492,7 @@ namespace ScreenRec
             base.OnClosed(e);
         }
 
-        // --- Получение GraphicsCaptureItem для монитора ---
+        // --- GraphicsCaptureItem для монитора ---
 
         [ComImport]
         [Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
@@ -431,7 +520,7 @@ namespace ScreenRec
             return item;
         }
 
-        // --- Конвертация нативного D3D11 устройства в WinRT ---
+        // --- D3D11 device interop ---
 
         [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true)]
         private static extern uint CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
@@ -503,19 +592,13 @@ namespace ScreenRec
                         {
                             Buffer.MemoryCopy(
                                 mapped.DataPointer.ToPointer(),
-                                dst,
-                                bufferSize,
-                                bufferSize);
+                                dst, bufferSize, bufferSize);
                         }
                     }
 
                     var bitmap = BitmapSource.Create(
-                        Width, Height,
-                        96, 96,
-                        PixelFormats.Bgra32,
-                        null,
-                        pixels,
-                        _stride);
+                        Width, Height, 96, 96,
+                        PixelFormats.Bgra32, null, pixels, _stride);
 
                     bitmap.Freeze();
                     return bitmap;
