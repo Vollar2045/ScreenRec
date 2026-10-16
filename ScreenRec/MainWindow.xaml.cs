@@ -44,10 +44,9 @@ namespace ScreenRec
 
         private const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
 
-        // --- Общие поля ---
         private AppSettings _settings = new AppSettings();
 
-        // --- Поля захвата ---
+        // --- Захват ---
         private Direct3D11CaptureFramePool? _framePool;
         private GraphicsCaptureSession? _session;
         private ID3D11Device? _nativeDevice;
@@ -60,7 +59,7 @@ namespace ScreenRec
         // --- Media Foundation (видео) ---
         private IMFSinkWriter? _sinkWriter;
         private int _streamIndex = -1;
-        private long _frameDuration = 333333; // 1/30 сек в 100-нс единицах
+        private long _frameDuration = 333333;
         private string? _outputFilePath;
         private int _videoWidth;
         private int _videoHeight;
@@ -77,6 +76,9 @@ namespace ScreenRec
         private const int AUDIO_CHANNELS = 2;
         private const int AUDIO_BYTES_PER_SECOND = 192000;
 
+        private readonly byte[] _silenceChunk = new byte[1920];
+        private long _lastAudioSampleTime = 0;
+
         private WasapiCapture? _micCapture;
         private WasapiLoopbackCapture? _systemCapture;
 
@@ -90,7 +92,6 @@ namespace ScreenRec
         private int _captureFps = 0;
         private System.Diagnostics.Stopwatch _captureFpsClock = System.Diagnostics.Stopwatch.StartNew();
 
-        // --- Флаги ---
         private bool _mfInitialized = false;
 
         public MainWindow()
@@ -112,7 +113,6 @@ namespace ScreenRec
                 return;
             }
 
-            // Таймер для обновления интерфейса (раз в секунду)
             _timerTick = new System.Windows.Threading.DispatcherTimer
             {
                 Interval = TimeSpan.FromMilliseconds(200)
@@ -178,7 +178,6 @@ namespace ScreenRec
                 return;
             }
 
-            // Пул на 10 буферов — запас для 144 Гц
             _framePool = Direct3D11CaptureFramePool.Create(
                 _winrtDevice,
                 DirectXPixelFormat.B8G8R8A8UIntNormalized,
@@ -226,7 +225,6 @@ namespace ScreenRec
 
             try
             {
-                // 1. Путь
                 string videoFolder = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
                     "ScreenRec");
@@ -234,23 +232,17 @@ namespace ScreenRec
                 string fileName = $"recording_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
                 _outputFilePath = Path.Combine(videoFolder, fileName);
 
-                // 2. Размеры
                 _videoWidth = _stagingHelper.Width;
                 _videoHeight = _stagingHelper.Height;
                 _encodedWidth = Math.Min(_videoWidth, 1920) & ~1;
                 _encodedHeight = Math.Min(_videoHeight, 1080) & ~1;
 
-                // 3. SinkWriter с отключённым троттлингом
                 using (var attributes = MediaFactory.MFCreateAttributes(1))
                 {
                     attributes.Set(MediaFoundationAttributes.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
                     attributes.Set(MediaFoundationAttributes.MF_SINK_WRITER_DISABLE_THROTTLING, 1);
                     _sinkWriter = MediaFactory.MFCreateSinkWriterFromURL(_outputFilePath, null, attributes);
                 }
-
-                // ============================================================
-                // ШАГ A: AddStream
-                // ============================================================
 
                 // A.1: Видео-поток
                 using (var mediaTypeOut = MediaFactory.MFCreateMediaType())
@@ -288,10 +280,6 @@ namespace ScreenRec
                     }
                 }
 
-                // ============================================================
-                // ШАГ B: SetInputMediaType
-                // ============================================================
-
                 // B.1: Видео входной тип
                 using (var mediaTypeIn = MediaFactory.MFCreateMediaType())
                 {
@@ -327,13 +315,10 @@ namespace ScreenRec
                     StartAudioCapture();
                 }
 
-                // ============================================================
-                // ШАГ C: Запуск
-                // ============================================================
-
-                // Секундомер стартует ДО BeginWriting — общий отсчёт для видео и аудио
+                // C: Запуск
                 _recordingClock.Restart();
                 _lastVideoSampleTime = 0;
+                _lastAudioSampleTime = 0;
 
                 _sinkWriter.BeginWriting();
                 _isRecording = true;
@@ -362,7 +347,7 @@ namespace ScreenRec
             }
         }
 
-        // --- Захват аудио с прямой конвертацией float → PCM16 ---
+        // --- Захват аудио ---
 
         private void StartAudioCapture()
         {
@@ -401,7 +386,7 @@ namespace ScreenRec
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
-                if (_audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
+                if (pcm16.Length > 0 && _audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
             }
             catch (Exception ex)
             {
@@ -415,7 +400,7 @@ namespace ScreenRec
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
-                if (_audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
+                if (pcm16.Length > 0 && _audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
             }
             catch (Exception ex)
             {
@@ -461,10 +446,17 @@ namespace ScreenRec
                     if (_audioQueue.TryDequeue(out var chunk))
                     {
                         WriteAudioBytes(chunk, chunk.Length);
+
+                        // Спим столько, сколько длится этот чанк в реальном времени.
+                        // Это привязывает скорость записи к реальному времени.
+                        int sleepMs = (int)(1000L * chunk.Length / AUDIO_BYTES_PER_SECOND);
+                        if (sleepMs > 0) Thread.Sleep(sleepMs);
                     }
                     else
                     {
-                        Thread.Sleep(1);
+                        // Очередь пуста — источник молчит. Пишем чанк тишины и спим его длительность.
+                        WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
+                        Thread.Sleep(10);
                     }
                 }
                 catch (Exception ex)
@@ -491,11 +483,10 @@ namespace ScreenRec
 
             long sampleDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
 
-            // Таймстемп из того же секундомера, что и видео
-            long sampleTime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
-
-            sample.SampleTime = sampleTime;
+            // Простой монотонный счётчик — таймстемп растёт ровно на длительность чанка
+            sample.SampleTime = _lastAudioSampleTime;
             sample.SampleDuration = sampleDuration;
+            _lastAudioSampleTime += sampleDuration;
 
             _sinkWriter.WriteSample(_audioStreamIndex, sample);
         }
@@ -577,7 +568,6 @@ namespace ScreenRec
 
             _frameCount++;
 
-            // Отладка: считаем реальный FPS захвата
             _captureFpsCounter++;
             if (_captureFpsClock.ElapsedMilliseconds >= 1000)
             {
@@ -600,7 +590,6 @@ namespace ScreenRec
                     frame.ContentSize.Height);
             }
 
-            // Предпросмотр — реже во время записи, чтобы не отвлекать поток
             int previewInterval = _isRecording ? 12 : 6;
             if (_frameCount % previewInterval == 0)
             {
@@ -616,12 +605,10 @@ namespace ScreenRec
                 }
             }
 
-            // Запись видео с frame pacing
             if (_isRecording && _sinkWriter != null)
             {
                 long currentSampleTime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
 
-                // Пишем кадр, если прошло минимум 1/30 секунды
                 if (currentSampleTime - _lastVideoSampleTime >= _frameDuration)
                 {
                     try
@@ -634,7 +621,6 @@ namespace ScreenRec
                         System.Diagnostics.Debug.WriteLine($"Ошибка записи кадра: {ex.Message}");
                     }
                 }
-                // Иначе пропускаем — лишние кадры отбрасываются
             }
         }
 
