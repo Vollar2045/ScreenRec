@@ -780,6 +780,22 @@ namespace ScreenRec
 
             CleanupVideo();
 
+            try
+            {
+                // 30 чанков × 10 мс = 300 мс тишины
+                for (int i = 0; i < 30; i++)
+                {
+                    WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
+                }
+
+                // Даём энкодеру время переварить фреймы
+                Thread.Sleep(200);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Ошибка дописи тишины: {ex.Message}");
+            }
+
             try { _sinkWriter?.Finalize(); }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Ошибка финализации: {ex.Message}"); }
 

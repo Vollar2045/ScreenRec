@@ -21,7 +21,7 @@
     public class AppSettings
     {
         // --- Аудио ---
-        public AudioMode AudioMode { get; set; } = AudioMode.None;
+        public AudioMode AudioMode { get; set; } = AudioMode.Both;
 
         // --- Видео ---
         public int Fps { get; set; } = 30;
