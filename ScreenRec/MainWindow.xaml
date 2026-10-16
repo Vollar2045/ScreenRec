@@ -18,6 +18,9 @@
             <Button x:Name="SettingsBtn" Content="Настройки"
             Width="120" Height="32" Margin="10,0,0,0"
             Click="SettingsBtn_Click"/>
+            <TextBlock x:Name="TimerText" Margin="20,0,0,0"
+           VerticalAlignment="Center" FontSize="14" FontWeight="Bold"
+           Foreground="Red" Text=""/>
         </StackPanel>
 
         <Border Grid.Row="1" Background="Black" Margin="10">

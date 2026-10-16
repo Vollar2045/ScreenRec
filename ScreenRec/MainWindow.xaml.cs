@@ -9,6 +9,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 using Vortice.MediaFoundation;
@@ -59,13 +60,17 @@ namespace ScreenRec
         // --- Media Foundation (видео) ---
         private IMFSinkWriter? _sinkWriter;
         private int _streamIndex = -1;
-        private long _frameDuration = 10_000_000 / 30;
+        private long _frameDuration = 333333; // 1/30 сек в 100-нс единицах
         private string? _outputFilePath;
         private int _videoWidth;
         private int _videoHeight;
         private int _encodedWidth;
         private int _encodedHeight;
-        private long _recordedFrameCount = 0;
+
+        // --- Секундомер записи ---
+        private System.Diagnostics.Stopwatch _recordingClock = new();
+        private long _lastVideoSampleTime = 0;
+        private System.Windows.Threading.DispatcherTimer? _timerTick;
 
         // --- Аудио ---
         private const int AUDIO_SAMPLE_RATE = 48000;
@@ -74,18 +79,16 @@ namespace ScreenRec
 
         private WasapiCapture? _micCapture;
         private WasapiLoopbackCapture? _systemCapture;
-        private BufferedWaveProvider? _micNativeBuffer;
-        private BufferedWaveProvider? _systemNativeBuffer;
-        private MediaFoundationResampler? _micResampler;
-        private MediaFoundationResampler? _systemResampler;
 
-        // --- Аудио-конвейер: отдельная очередь и поток для записи в MF ---
-        private Thread? _audioCaptureThread;   // читает из ресемплера → кладёт в очередь
-        private Thread? _audioWriterThread;    // читает из очереди → пишет в SinkWriter
         private ConcurrentQueue<byte[]> _audioQueue = new();
+        private Thread? _audioWriterThread;
         private volatile bool _audioPumpRunning = false;
         private int _audioStreamIndex = -1;
-        private long _audioSampleCount = 0;
+
+        // --- Отладка FPS захвата ---
+        private int _captureFpsCounter = 0;
+        private int _captureFps = 0;
+        private System.Diagnostics.Stopwatch _captureFpsClock = System.Diagnostics.Stopwatch.StartNew();
 
         // --- Флаги ---
         private bool _mfInitialized = false;
@@ -109,7 +112,27 @@ namespace ScreenRec
                 return;
             }
 
+            // Таймер для обновления интерфейса (раз в секунду)
+            _timerTick = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(200)
+            };
+            _timerTick.Tick += TimerTick_Tick;
+
             await StartPreview();
+        }
+
+        private void TimerTick_Tick(object? sender, EventArgs e)
+        {
+            if (_isRecording)
+            {
+                var elapsed = _recordingClock.Elapsed;
+                TimerText.Text = $"● {elapsed:mm\\:ss}";
+            }
+            else
+            {
+                TimerText.Text = "";
+            }
         }
 
         // --- Предпросмотр ---
@@ -155,10 +178,11 @@ namespace ScreenRec
                 return;
             }
 
+            // Пул на 10 буферов — запас для 144 Гц
             _framePool = Direct3D11CaptureFramePool.Create(
                 _winrtDevice,
                 DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                2,
+                10,
                 _captureItem.Size);
 
             _framePool.FrameArrived += OnFrameArrived;
@@ -216,10 +240,11 @@ namespace ScreenRec
                 _encodedWidth = Math.Min(_videoWidth, 1920) & ~1;
                 _encodedHeight = Math.Min(_videoHeight, 1080) & ~1;
 
-                // 3. SinkWriter
+                // 3. SinkWriter с отключённым троттлингом
                 using (var attributes = MediaFactory.MFCreateAttributes(1))
                 {
                     attributes.Set(MediaFoundationAttributes.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                    attributes.Set(MediaFoundationAttributes.MF_SINK_WRITER_DISABLE_THROTTLING, 1);
                     _sinkWriter = MediaFactory.MFCreateSinkWriterFromURL(_outputFilePath, null, attributes);
                 }
 
@@ -298,7 +323,7 @@ namespace ScreenRec
                         _sinkWriter.SetInputMediaType(_audioStreamIndex, audioTypeIn, null);
                     }
 
-                    _audioSampleCount = 0;
+                    _audioQueue = new ConcurrentQueue<byte[]>();
                     StartAudioCapture();
                 }
 
@@ -306,12 +331,17 @@ namespace ScreenRec
                 // ШАГ C: Запуск
                 // ============================================================
 
-                _sinkWriter.BeginWriting();
-                _recordedFrameCount = 0;
+                // Секундомер стартует ДО BeginWriting — общий отсчёт для видео и аудио
+                _recordingClock.Restart();
+                _lastVideoSampleTime = 0;
 
+                _sinkWriter.BeginWriting();
                 _isRecording = true;
+
                 RecordBtn.Content = "Остановить запись";
                 StatusText.Text = $"● Запись в {fileName}";
+
+                _timerTick?.Start();
 
                 if (_session != null)
                 {
@@ -328,134 +358,92 @@ namespace ScreenRec
                 CleanupAudio();
                 CleanupSinkWriter();
                 _isRecording = false;
+                _timerTick?.Stop();
             }
         }
 
-        // --- Захват аудио с разделением на два потока (читатель + писатель) ---
+        // --- Захват аудио с прямой конвертацией float → PCM16 ---
 
         private void StartAudioCapture()
         {
             bool useMic = _settings.AudioMode == AudioMode.Microphone || _settings.AudioMode == AudioMode.Both;
             bool useSystem = _settings.AudioMode == AudioMode.System || _settings.AudioMode == AudioMode.Both;
 
-            var targetFormat = new WaveFormat(AUDIO_SAMPLE_RATE, 16, AUDIO_CHANNELS);
-
-            _audioQueue = new ConcurrentQueue<byte[]>();
-
             if (useMic)
             {
                 _micCapture = new WasapiCapture();
-                var nativeFormat = _micCapture.WaveFormat;
+                var fmt = _micCapture.WaveFormat;
+                System.Diagnostics.Debug.WriteLine($"Микрофон: {fmt.SampleRate} Гц, " +
+                    $"{fmt.BitsPerSample} бит, {fmt.Channels} каналов, {fmt.Encoding}");
 
-                System.Diagnostics.Debug.WriteLine($"Микрофон: {nativeFormat.SampleRate} Гц, " +
-                    $"{nativeFormat.BitsPerSample} бит, {nativeFormat.Channels} каналов, {nativeFormat.Encoding}");
-
-                _micNativeBuffer = new BufferedWaveProvider(nativeFormat, TimeSpan.FromMilliseconds(300))
-                {
-                    ReadFully = false,
-                    DiscardOnBufferOverflow = true
-                };
-
-                _micResampler = new MediaFoundationResampler(_micNativeBuffer, targetFormat)
-                {
-                    ResamplerQuality = 20
-                };
-
-                _micCapture.DataAvailable += (s, a) =>
-                {
-                    if (a.BytesRecorded > 0)
-                    {
-                        try { _micNativeBuffer.AddSamples(a.Buffer, 0, a.BytesRecorded); }
-                        catch { }
-                    }
-                };
-
+                _micCapture.DataAvailable += OnMicDataAvailable;
                 _micCapture.StartRecording();
             }
             else if (useSystem)
             {
                 _systemCapture = new WasapiLoopbackCapture();
-                var nativeFormat = _systemCapture.WaveFormat;
+                var fmt = _systemCapture.WaveFormat;
+                System.Diagnostics.Debug.WriteLine($"Система: {fmt.SampleRate} Гц, " +
+                    $"{fmt.BitsPerSample} бит, {fmt.Channels} каналов, {fmt.Encoding}");
 
-                System.Diagnostics.Debug.WriteLine($"Система: {nativeFormat.SampleRate} Гц, " +
-                    $"{nativeFormat.BitsPerSample} бит, {nativeFormat.Channels} каналов, {nativeFormat.Encoding}");
-
-                _systemNativeBuffer = new BufferedWaveProvider(nativeFormat, TimeSpan.FromMilliseconds(300))
-                {
-                    ReadFully = false,
-                    DiscardOnBufferOverflow = true
-                };
-
-                _systemResampler = new MediaFoundationResampler(_systemNativeBuffer, targetFormat)
-                {
-                    ResamplerQuality = 20
-                };
-
-                _systemCapture.DataAvailable += (s, a) =>
-                {
-                    if (a.BytesRecorded > 0)
-                    {
-                        try { _systemNativeBuffer.AddSamples(a.Buffer, 0, a.BytesRecorded); }
-                        catch { }
-                    }
-                };
-
+                _systemCapture.DataAvailable += OnSystemDataAvailable;
                 _systemCapture.StartRecording();
             }
 
-            // Поток-читатель: забирает данные из ресемплера и складывает в очередь
             _audioPumpRunning = true;
-            _audioCaptureThread = new Thread(AudioCaptureLoop) { IsBackground = true, Name = "AudioCapture" };
-            _audioCaptureThread.Start();
-
-            // Поток-писатель: забирает данные из очереди и пишет в SinkWriter
             _audioWriterThread = new Thread(AudioWriterLoop) { IsBackground = true, Name = "AudioWriter" };
             _audioWriterThread.Start();
         }
 
-        private void AudioCaptureLoop()
+        private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
         {
-            // Читаем блоками по ~50 мс (9600 байт при 48 кГц / 16 бит / стерео)
-            var readBuffer = new byte[9600];
-
-            while (_audioPumpRunning)
+            if (!_isRecording || e.BytesRecorded == 0) return;
+            try
             {
-                try
-                {
-                    if (!_isRecording)
-                    {
-                        Thread.Sleep(5);
-                        continue;
-                    }
-
-                    IWaveProvider? source = _micResampler ?? (IWaveProvider?)_systemResampler;
-                    if (source == null) { Thread.Sleep(5); continue; }
-
-                    int bytesRead = source.Read(readBuffer.AsSpan());
-
-                    if (bytesRead > 0)
-                    {
-                        // Копируем только реально прочитанные байты
-                        var chunk = new byte[bytesRead];
-                        Buffer.BlockCopy(readBuffer, 0, chunk, 0, bytesRead);
-
-                        // Ограничиваем очередь, чтобы не росла бесконечно
-                        if (_audioQueue.Count < 100)
-                        {
-                            _audioQueue.Enqueue(chunk);
-                        }
-                    }
-                    else
-                    {
-                        Thread.Sleep(1);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка аудио-читателя: {ex.Message}");
-                    Thread.Sleep(5);
-                }
+                var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
+                if (_audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
             }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Ошибка обработки микрофона: {ex.Message}");
+            }
+        }
+
+        private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
+        {
+            if (!_isRecording || e.BytesRecorded == 0) return;
+            try
+            {
+                var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
+                if (_audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Ошибка обработки системы: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 32-bit IEEE Float → 16-bit PCM.
+        /// </summary>
+        private static byte[] ConvertFloat32ToPcm16(byte[] input, int bytesRecorded)
+        {
+            int sampleCount = bytesRecorded / 4;
+            byte[] output = new byte[sampleCount * 2];
+
+            for (int i = 0; i < sampleCount; i++)
+            {
+                float sample = BitConverter.ToSingle(input, i * 4);
+
+                if (sample > 1.0f) sample = 1.0f;
+                else if (sample < -1.0f) sample = -1.0f;
+
+                short s = (short)(sample * 32767f);
+                output[i * 2] = (byte)(s & 0xFF);
+                output[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+            }
+
+            return output;
         }
 
         private void AudioWriterLoop()
@@ -476,7 +464,6 @@ namespace ScreenRec
                     }
                     else
                     {
-                        // Очередь пуста — короткая пауза, чтобы не жечь CPU
                         Thread.Sleep(1);
                     }
                 }
@@ -503,22 +490,25 @@ namespace ScreenRec
             sample.AddBuffer(mediaBuffer);
 
             long sampleDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
-            sample.SampleTime = _audioSampleCount * sampleDuration;
+
+            // Таймстемп из того же секундомера, что и видео
+            long sampleTime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
+
+            sample.SampleTime = sampleTime;
             sample.SampleDuration = sampleDuration;
 
             _sinkWriter.WriteSample(_audioStreamIndex, sample);
-            _audioSampleCount++;
         }
 
         private void CleanupAudio()
         {
-            _audioPumpRunning = false;
-
-            if (_audioCaptureThread != null)
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (_audioQueue.Count > 0 && sw.ElapsedMilliseconds < 1500)
             {
-                try { _audioCaptureThread.Join(500); } catch { }
-                _audioCaptureThread = null;
+                Thread.Sleep(10);
             }
+
+            _audioPumpRunning = false;
 
             if (_audioWriterThread != null)
             {
@@ -529,6 +519,7 @@ namespace ScreenRec
             if (_micCapture != null)
             {
                 try { _micCapture.StopRecording(); } catch { }
+                try { _micCapture.DataAvailable -= OnMicDataAvailable; } catch { }
                 try { _micCapture.Dispose(); } catch { }
                 _micCapture = null;
             }
@@ -536,17 +527,11 @@ namespace ScreenRec
             if (_systemCapture != null)
             {
                 try { _systemCapture.StopRecording(); } catch { }
+                try { _systemCapture.DataAvailable -= OnSystemDataAvailable; } catch { }
                 try { _systemCapture.Dispose(); } catch { }
                 _systemCapture = null;
             }
 
-            try { _micResampler?.Dispose(); } catch { }
-            try { _systemResampler?.Dispose(); } catch { }
-            _micResampler = null;
-            _systemResampler = null;
-
-            _micNativeBuffer = null;
-            _systemNativeBuffer = null;
             _audioQueue = new ConcurrentQueue<byte[]>();
             _audioStreamIndex = -1;
         }
@@ -558,6 +543,9 @@ namespace ScreenRec
             _isRecording = false;
             RecordBtn.Content = "Начать запись";
             StatusText.Text = "Предпросмотр активен";
+
+            _timerTick?.Stop();
+            TimerText.Text = "";
 
             if (_session != null)
             {
@@ -588,6 +576,17 @@ namespace ScreenRec
             if (frame == null) return;
 
             _frameCount++;
+
+            // Отладка: считаем реальный FPS захвата
+            _captureFpsCounter++;
+            if (_captureFpsClock.ElapsedMilliseconds >= 1000)
+            {
+                _captureFps = _captureFpsCounter;
+                _captureFpsCounter = 0;
+                _captureFpsClock.Restart();
+                System.Diagnostics.Debug.WriteLine($"WGC FPS: {_captureFps}");
+            }
+
             var surface = frame.Surface;
 
             if (_stagingHelper == null ||
@@ -601,13 +600,14 @@ namespace ScreenRec
                     frame.ContentSize.Height);
             }
 
-            if (_frameCount % 3 == 0)
+            // Предпросмотр — реже во время записи, чтобы не отвлекать поток
+            int previewInterval = _isRecording ? 12 : 6;
+            if (_frameCount % previewInterval == 0)
             {
                 var bitmap = _stagingHelper.CopyToBitmap(surface);
                 if (bitmap != null)
                 {
-                    // BeginInvoke — не блокируем поток захвата, пока UI занят
-                    Dispatcher.BeginInvoke(new Action(() =>
+                    Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
                     {
                         PreviewImage.Source = bitmap;
                         if (!_isRecording)
@@ -616,21 +616,29 @@ namespace ScreenRec
                 }
             }
 
+            // Запись видео с frame pacing
             if (_isRecording && _sinkWriter != null)
             {
-                try
+                long currentSampleTime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
+
+                // Пишем кадр, если прошло минимум 1/30 секунды
+                if (currentSampleTime - _lastVideoSampleTime >= _frameDuration)
                 {
-                    WriteFrameToSink(surface);
-                    _recordedFrameCount++;
+                    try
+                    {
+                        WriteFrameToSink(surface, currentSampleTime);
+                        _lastVideoSampleTime = currentSampleTime;
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Ошибка записи кадра: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка записи кадра: {ex.Message}");
-                }
+                // Иначе пропускаем — лишние кадры отбрасываются
             }
         }
 
-        private void WriteFrameToSink(Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface surface)
+        private void WriteFrameToSink(Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface surface, long sampleTime)
         {
             var access = surface.As<IDirect3DDxgiInterfaceAccess>();
             var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
@@ -644,7 +652,6 @@ namespace ScreenRec
             using var sample = MediaFactory.MFCreateSample();
             sample.AddBuffer(buffer);
 
-            long sampleTime = _frameDuration * _recordedFrameCount;
             sample.SampleTime = sampleTime;
             sample.SampleDuration = _frameDuration;
 
@@ -664,6 +671,8 @@ namespace ScreenRec
                 StopRecording();
 
             CleanupAudio();
+
+            _timerTick?.Stop();
 
             _session?.Dispose();
             _session = null;
