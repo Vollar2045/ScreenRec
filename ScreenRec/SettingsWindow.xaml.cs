@@ -6,16 +6,12 @@ namespace ScreenRec
     {
         private readonly AppSettings _workingCopy;
 
-        /// <summary>
-        /// Итоговые настройки, которые вернутся в главное окно после нажатия "ОК".
-        /// </summary>
         public AppSettings Result { get; private set; }
 
         public SettingsWindow(AppSettings current)
         {
             InitializeComponent();
 
-            // Работаем с копией, чтобы можно было отменить изменения
             _workingCopy = current.Clone();
             Result = current.Clone();
 
@@ -24,21 +20,20 @@ namespace ScreenRec
 
         private void LoadSettingsToUI()
         {
-            // Загружаем текущий режим аудио в RadioButton-ы
             switch (_workingCopy.AudioMode)
             {
-                case AudioMode.None:
-                    AudioNone.IsChecked = true;
-                    break;
-                case AudioMode.Microphone:
-                    AudioMic.IsChecked = true;
-                    break;
-                case AudioMode.System:
-                    AudioSystem.IsChecked = true;
-                    break;
-                case AudioMode.Both:
-                    AudioBoth.IsChecked = true;
-                    break;
+                case AudioMode.None: AudioNone.IsChecked = true; break;
+                case AudioMode.Microphone: AudioMic.IsChecked = true; break;
+                case AudioMode.System: AudioSystem.IsChecked = true; break;
+                case AudioMode.Both: AudioBoth.IsChecked = true; break;
+            }
+
+            // Устанавливаем выбранный формат
+            switch (_workingCopy.Format)
+            {
+                case "3GP": FormatCombo.SelectedIndex = 1; break;
+                case "M4V": FormatCombo.SelectedIndex = 2; break;
+                default: FormatCombo.SelectedIndex = 0; break;
             }
         }
 
@@ -52,6 +47,14 @@ namespace ScreenRec
                 _workingCopy.AudioMode = AudioMode.Both;
             else
                 _workingCopy.AudioMode = AudioMode.None;
+
+            // Сохраняем выбранный формат
+            switch (FormatCombo.SelectedIndex)
+            {
+                case 1: _workingCopy.Format = "3GP"; break;
+                case 2: _workingCopy.Format = "M4V"; break;
+                default: _workingCopy.Format = "MP4"; break;
+            }
         }
 
         private void OkBtn_Click(object sender, RoutedEventArgs e)

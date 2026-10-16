@@ -232,7 +232,14 @@ namespace ScreenRec
                     Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
                     "ScreenRec");
                 Directory.CreateDirectory(videoFolder);
-                string fileName = $"recording_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
+                string extension = _settings.Format switch
+                {
+                    "3GP" => ".3gp",
+                    "M4V" => ".m4v",
+                    _ => ".mp4"
+                };
+
+                string fileName = $"recording_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}{extension}";
                 _outputFilePath = Path.Combine(videoFolder, fileName);
 
                 _videoWidth = _stagingHelper.Width;
@@ -252,7 +259,8 @@ namespace ScreenRec
                 {
                     mediaTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.H264);
-                    mediaTypeOut.Set(MediaTypeAttributeKeys.AvgBitrate, 8_000_000);
+                    int videoBitrate = _settings.Format == "3GP" ? 2_000_000 : 8_000_000;
+                    mediaTypeOut.Set(MediaTypeAttributeKeys.AvgBitrate, videoBitrate);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
                     MediaFactory.MFSetAttributeSize(mediaTypeOut, MediaTypeAttributeKeys.FrameSize, (uint)_encodedWidth, (uint)_encodedHeight);
                     MediaFactory.MFSetAttributeRatio(mediaTypeOut, MediaTypeAttributeKeys.FrameRate, 30, 1);
@@ -848,7 +856,6 @@ namespace ScreenRec
                 return null;
             }
         }
-
         public void Dispose()
         {
             _stagingTexture?.Dispose();

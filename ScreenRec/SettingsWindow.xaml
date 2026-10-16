@@ -27,7 +27,7 @@
                 </StackPanel>
             </TabItem>
 
-            <!-- Вкладка "Видео" (задел на будущее) -->
+            <!-- Вкладка "Видео" -->
             <TabItem Header="Видео">
                 <StackPanel Margin="15">
                     <TextBlock Text="Настройки видео" FontWeight="Bold" Margin="0,0,0,10"/>
@@ -39,14 +39,15 @@
                 </StackPanel>
             </TabItem>
 
-            <!-- Вкладка "Формат" (задел на будущее) -->
+            <!-- Вкладка "Формат" -->
             <TabItem Header="Формат">
                 <StackPanel Margin="15">
-                    <TextBlock Text="Настройки формата" FontWeight="Bold" Margin="0,0,0,10"/>
-                    <TextBlock Text="Будут добавлены позже:"
-                               Foreground="Gray" FontStyle="Italic"/>
-                    <TextBlock Text="— Формат файла (MP4 / AVI)"/>
-                    <TextBlock Text="— Битрейт видео"/>
+                    <TextBlock Text="Формат файла:" FontWeight="Bold" Margin="0,0,0,10"/>
+                    <ComboBox x:Name="FormatCombo" Width="200" SelectedIndex="0">
+                        <ComboBoxItem Content="MP4 (.mp4)"/>
+                        <ComboBoxItem Content="3GP (.3gp)"/>
+                        <ComboBoxItem Content="MPEG-4 (.m4v)"/>
+                    </ComboBox>
                 </StackPanel>
             </TabItem>
         </TabControl>
