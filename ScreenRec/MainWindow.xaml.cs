@@ -30,6 +30,29 @@ namespace ScreenRec
         IntPtr GetInterface([In] Guid iid);
     }
 
+    [ComImport]
+    [Guid("7C39D3B9-9C4E-4A15-9A9A-2D13F0B3F1A3")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IGraphicsCaptureSession6
+    {
+        void put_MinUpdateInterval(TimeSpan value);
+        TimeSpan get_MinUpdateInterval();
+    }
+
+    internal sealed class VideoFrame
+    {
+        public ID3D11Texture2D Texture { get; }
+        public long SampleTime { get; }
+        public long SampleDuration { get; }
+
+        public VideoFrame(ID3D11Texture2D texture, long sampleTime, long sampleDuration)
+        {
+            Texture = texture;
+            SampleTime = sampleTime;
+            SampleDuration = sampleDuration;
+        }
+    }
+
     public partial class MainWindow : Window
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -56,7 +79,7 @@ namespace ScreenRec
         private int _frameCount = 0;
         private bool _isRecording = false;
 
-        // --- Media Foundation (видео) ---
+        // --- Media Foundation ---
         private IMFSinkWriter? _sinkWriter;
         private int _streamIndex = -1;
         private long _frameDuration = 333333;
@@ -78,21 +101,26 @@ namespace ScreenRec
 
         private readonly byte[] _silenceChunk = new byte[1920];
         private long _lastAudioSampleTime = 0;
+        private long _audioExpectedRealtime = 0; // ожидаемое реальное время аудио-расписания
 
         private WasapiCapture? _micCapture;
         private WasapiLoopbackCapture? _systemCapture;
 
-        // Две отдельные очереди: для микрофона и системного звука
-        private ConcurrentQueue<byte[]> _audioQueueMic = new();
-        private ConcurrentQueue<byte[]> _audioQueueSystem = new();
+        private const int MAX_AUDIO_QUEUE = 50;
+        private const int MAX_VIDEO_QUEUE = 20;
+
+        private BlockingCollection<byte[]> _audioQueueMic = new(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
+        private BlockingCollection<byte[]> _audioQueueSystem = new(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
+        private BlockingCollection<VideoFrame> _videoQueue = new(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
 
         private Thread? _audioWriterThread;
+        private Thread? _videoWriterThread;
         private volatile bool _audioPumpRunning = false;
+        private volatile bool _videoPumpRunning = false;
+        private volatile bool _isFinalizing = false;
         private int _audioStreamIndex = -1;
 
-        // --- Отладка FPS захвата ---
         private int _captureFpsCounter = 0;
-        private int _captureFps = 0;
         private System.Diagnostics.Stopwatch _captureFpsClock = System.Diagnostics.Stopwatch.StartNew();
 
         private bool _mfInitialized = false;
@@ -190,6 +218,33 @@ namespace ScreenRec
             _framePool.FrameArrived += OnFrameArrived;
 
             _session = _framePool.CreateCaptureSession(_captureItem);
+
+            // Снимаем троттлинг WGC на Windows 11 24H2+
+            try
+            {
+                var sessionPtr = Marshal.GetIUnknownForObject(_session);
+                var iid = new Guid("7C39D3B9-9C4E-4A15-9A9A-2D13F0B3F1A3");
+                var hr = Marshal.QueryInterface(sessionPtr, ref iid, out IntPtr session6Ptr);
+
+                if (hr == 0 && session6Ptr != IntPtr.Zero)
+                {
+                    var session6 = (IGraphicsCaptureSession6)Marshal.GetObjectForIUnknown(session6Ptr);
+                    session6.put_MinUpdateInterval(TimeSpan.Zero);
+                    System.Diagnostics.Debug.WriteLine("MinUpdateInterval установлен в 0 (троттлинг WGC снят).");
+                    Marshal.Release(session6Ptr);
+                }
+                else
+                {
+                    System.Diagnostics.Debug.WriteLine("IGraphicsCaptureSession6 не поддерживается.");
+                }
+
+                Marshal.Release(sessionPtr);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"MinUpdateInterval не поддерживается: {ex.Message}");
+            }
+
             _session.StartCapture();
 
             try { _session.IsBorderRequired = false; } catch { }
@@ -232,6 +287,7 @@ namespace ScreenRec
                     Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
                     "ScreenRec");
                 Directory.CreateDirectory(videoFolder);
+
                 string extension = _settings.Format switch
                 {
                     "3GP" => ".3gp",
@@ -259,6 +315,7 @@ namespace ScreenRec
                 {
                     mediaTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.H264);
+
                     int videoBitrate = _settings.Format == "3GP" ? 2_000_000 : 8_000_000;
                     mediaTypeOut.Set(MediaTypeAttributeKeys.AvgBitrate, videoBitrate);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
@@ -322,18 +379,26 @@ namespace ScreenRec
                         _sinkWriter.SetInputMediaType(_audioStreamIndex, audioTypeIn, null);
                     }
 
-                    _audioQueueMic = new ConcurrentQueue<byte[]>();
-                    _audioQueueSystem = new ConcurrentQueue<byte[]>();
+                    _audioQueueMic = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
+                    _audioQueueSystem = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
                     StartAudioCapture();
                 }
+
+                _videoQueue = new BlockingCollection<VideoFrame>(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
 
                 // C: Запуск
                 _recordingClock.Restart();
                 _lastVideoSampleTime = 0;
                 _lastAudioSampleTime = 0;
+                _audioExpectedRealtime = 0;
+                _isFinalizing = false;
 
                 _sinkWriter.BeginWriting();
                 _isRecording = true;
+
+                _videoPumpRunning = true;
+                _videoWriterThread = new Thread(VideoWriterLoop) { IsBackground = true, Name = "VideoWriter" };
+                _videoWriterThread.Start();
 
                 RecordBtn.Content = "Остановить запись";
                 StatusText.Text = $"● Запись в {fileName}";
@@ -353,10 +418,74 @@ namespace ScreenRec
                     $"{ex.StackTrace}");
 
                 CleanupAudio();
+                CleanupVideo();
                 CleanupSinkWriter();
                 _isRecording = false;
                 _timerTick?.Stop();
             }
+        }
+
+        // --- Поток-писатель видео ---
+
+        private void VideoWriterLoop()
+        {
+            while (_videoPumpRunning)
+            {
+                try
+                {
+                    if (_sinkWriter == null)
+                    {
+                        Thread.Sleep(2);
+                        continue;
+                    }
+
+                    if (_videoQueue.TryTake(out var frame, 10))
+                    {
+                        try
+                        {
+                            using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(
+                                typeof(ID3D11Texture2D).GUID, frame.Texture, 0, false);
+
+                            buffer.CurrentLength = buffer.MaxLength;
+
+                            using var sample = MediaFactory.MFCreateSample();
+                            sample.AddBuffer(buffer);
+
+                            sample.SampleTime = frame.SampleTime;
+                            sample.SampleDuration = frame.SampleDuration;
+
+                            _sinkWriter.WriteSample(_streamIndex, sample);
+                        }
+                        finally
+                        {
+                            frame.Texture.Dispose();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Ошибка видео-писателя: {ex.Message}");
+                    Thread.Sleep(5);
+                }
+            }
+        }
+
+        private void CleanupVideo()
+        {
+            _videoPumpRunning = false;
+
+            if (_videoWriterThread != null)
+            {
+                try { _videoWriterThread.Join(500); } catch { }
+                _videoWriterThread = null;
+            }
+
+            while (_videoQueue.TryTake(out var frame))
+            {
+                try { frame.Texture.Dispose(); } catch { }
+            }
+            _videoQueue.Dispose();
+            _videoQueue = new BlockingCollection<VideoFrame>(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
         }
 
         // --- Захват аудио ---
@@ -399,12 +528,16 @@ namespace ScreenRec
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
-                if (pcm16.Length > 0 && _audioQueueMic.Count < 200) _audioQueueMic.Enqueue(pcm16);
+                if (pcm16.Length > 0)
+                {
+                    if (!_audioQueueMic.TryAdd(pcm16))
+                    {
+                        if (_audioQueueMic.TryTake(out var _)) { }
+                        _audioQueueMic.TryAdd(pcm16);
+                    }
+                }
             }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Ошибка обработки микрофона: {ex.Message}");
-            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Mic: {ex.Message}"); }
         }
 
         private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
@@ -413,17 +546,18 @@ namespace ScreenRec
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
-                if (pcm16.Length > 0 && _audioQueueSystem.Count < 200) _audioQueueSystem.Enqueue(pcm16);
+                if (pcm16.Length > 0)
+                {
+                    if (!_audioQueueSystem.TryAdd(pcm16))
+                    {
+                        if (_audioQueueSystem.TryTake(out var _)) { }
+                        _audioQueueSystem.TryAdd(pcm16);
+                    }
+                }
             }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Ошибка обработки системы: {ex.Message}");
-            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Sys: {ex.Message}"); }
         }
 
-        /// <summary>
-        /// 32-bit IEEE Float → 16-bit PCM.
-        /// </summary>
         private static byte[] ConvertFloat32ToPcm16(byte[] input, int bytesRecorded)
         {
             int sampleCount = bytesRecorded / 4;
@@ -432,7 +566,6 @@ namespace ScreenRec
             for (int i = 0; i < sampleCount; i++)
             {
                 float sample = BitConverter.ToSingle(input, i * 4);
-
                 if (sample > 1.0f) sample = 1.0f;
                 else if (sample < -1.0f) sample = -1.0f;
 
@@ -440,7 +573,6 @@ namespace ScreenRec
                 output[i * 2] = (byte)(s & 0xFF);
                 output[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
             }
-
             return output;
         }
 
@@ -449,7 +581,7 @@ namespace ScreenRec
             bool useMic = _settings.AudioMode == AudioMode.Microphone || _settings.AudioMode == AudioMode.Both;
             bool useSystem = _settings.AudioMode == AudioMode.System || _settings.AudioMode == AudioMode.Both;
 
-            while (_audioPumpRunning)
+            while (_audioPumpRunning || _isFinalizing)
             {
                 try
                 {
@@ -459,70 +591,102 @@ namespace ScreenRec
                         continue;
                     }
 
-                    // --- Режим "Both": микшируем микрофон и систему ---
+                    // --- ФИНАЛИЗАЦИЯ: без Sleep, гоним всё из очереди ---
+                    if (_isFinalizing)
+                    {
+                        bool wrote = false;
+
+                        if (useMic && useSystem)
+                        {
+                            bool gotMic = _audioQueueMic.TryTake(out var m2);
+                            bool gotSys = _audioQueueSystem.TryTake(out var s2);
+
+                            if (gotMic && m2 != null) { WriteAudioBytes(m2, m2.Length); wrote = true; }
+                            if (gotSys && s2 != null) { WriteAudioBytes(s2, s2.Length); wrote = true; }
+                        }
+                        else
+                        {
+                            var q = useMic ? _audioQueueMic : _audioQueueSystem;
+                            if (q.TryTake(out var chunk2))
+                            {
+                                WriteAudioBytes(chunk2, chunk2.Length);
+                                wrote = true;
+                            }
+                        }
+
+                        if (!wrote) break;
+                        continue;
+                    }
+
+                    // --- ОБЫЧНЫЙ РЕЖИМ ---
                     if (useMic && useSystem)
                     {
-                        byte[] micChunk = _audioQueueMic.TryDequeue(out var m) ? m : _silenceChunk;
-                        byte[] sysChunk = _audioQueueSystem.TryDequeue(out var s) ? s : _silenceChunk;
+                        byte[] micChunk = _audioQueueMic.TryTake(out var m) ? m : _silenceChunk;
+                        byte[] sysChunk = _audioQueueSystem.TryTake(out var s) ? s : _silenceChunk;
 
                         int maxLen = Math.Max(micChunk.Length, sysChunk.Length);
                         int mixLen = (maxLen / 4) * 4;
-
-                        if (mixLen <= 0)
-                        {
-                            Thread.Sleep(5);
-                            continue;
-                        }
+                        if (mixLen <= 0) { Thread.Sleep(2); continue; }
 
                         byte[] mixed = new byte[mixLen];
-
                         for (int i = 0; i + 1 < mixLen; i += 2)
                         {
-                            short a = (i + 1 < micChunk.Length)
-                                ? BitConverter.ToInt16(micChunk, i)
-                                : (short)0;
-                            short b = (i + 1 < sysChunk.Length)
-                                ? BitConverter.ToInt16(sysChunk, i)
-                                : (short)0;
-
+                            short a = (i + 1 < micChunk.Length) ? BitConverter.ToInt16(micChunk, i) : (short)0;
+                            short b = (i + 1 < sysChunk.Length) ? BitConverter.ToInt16(sysChunk, i) : (short)0;
                             int sum = a + b;
                             if (sum > short.MaxValue) sum = short.MaxValue;
                             if (sum < short.MinValue) sum = short.MinValue;
-
                             short mixedSample = (short)sum;
                             mixed[i] = (byte)(mixedSample & 0xFF);
                             mixed[i + 1] = (byte)((mixedSample >> 8) & 0xFF);
                         }
 
                         WriteAudioBytes(mixed, mixed.Length);
-
-                        int sleepMs = (int)(1000L * mixLen / AUDIO_BYTES_PER_SECOND);
-                        if (sleepMs > 0) Thread.Sleep(sleepMs);
+                        PreciseAudioSleep(mixLen);
                     }
-                    // --- Режим "только микрофон" или "только система" ---
                     else
                     {
                         var queue = useMic ? _audioQueueMic : _audioQueueSystem;
 
-                        if (queue.TryDequeue(out var chunk))
+                        if (queue.TryTake(out var chunk, 10))
                         {
                             WriteAudioBytes(chunk, chunk.Length);
-
-                            int sleepMs = (int)(1000L * chunk.Length / AUDIO_BYTES_PER_SECOND);
-                            if (sleepMs > 0) Thread.Sleep(sleepMs);
+                            PreciseAudioSleep(chunk.Length);
                         }
                         else
                         {
                             WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
-                            Thread.Sleep(10);
+                            PreciseAudioSleep(_silenceChunk.Length);
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка аудио-писателя: {ex.Message}");
+                    System.Diagnostics.Debug.WriteLine($"AudioWriter: {ex.Message}");
                     Thread.Sleep(5);
                 }
+            }
+        }
+
+        /// <summary>
+        /// Точный сон, привязанный к расписанию: спим столько, чтобы следующая
+        /// итерация началась ровно через длительность записанного чанка аудио.
+        /// Если отстаём — не спим, догоняем. Если опережаем — спим разницу.
+        /// </summary>
+        private void PreciseAudioSleep(int bytesCount)
+        {
+            long chunkDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
+
+            _audioExpectedRealtime += chunkDuration;
+
+            long realtime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
+
+            long sleepTicks100ns = _audioExpectedRealtime - realtime;
+
+            if (sleepTicks100ns > 0)
+            {
+                int sleepMs = (int)(sleepTicks100ns / 10_000);
+                if (sleepMs > 0) Thread.Sleep(sleepMs);
             }
         }
 
@@ -551,12 +715,6 @@ namespace ScreenRec
 
         private void CleanupAudio()
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while ((_audioQueueMic.Count > 0 || _audioQueueSystem.Count > 0) && sw.ElapsedMilliseconds < 1500)
-            {
-                Thread.Sleep(10);
-            }
-
             _audioPumpRunning = false;
 
             if (_audioWriterThread != null)
@@ -581,8 +739,10 @@ namespace ScreenRec
                 _systemCapture = null;
             }
 
-            _audioQueueMic = new ConcurrentQueue<byte[]>();
-            _audioQueueSystem = new ConcurrentQueue<byte[]>();
+            _audioQueueMic.Dispose();
+            _audioQueueSystem.Dispose();
+            _audioQueueMic = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
+            _audioQueueSystem = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
             _audioStreamIndex = -1;
         }
 
@@ -602,11 +762,28 @@ namespace ScreenRec
                 try { _session.IsBorderRequired = false; } catch { }
             }
 
-            CleanupAudio();
+            // Останавливаем захватчики, чтобы не писали новые данные
+            if (_micCapture != null) { try { _micCapture.StopRecording(); } catch { } }
+            if (_systemCapture != null) { try { _systemCapture.StopRecording(); } catch { } }
+
+            // Включаем финализацию — поток-писатель доработает всё из очереди без Sleep
+            System.Diagnostics.Debug.WriteLine($"Финализация. Очереди: mic={_audioQueueMic.Count}, sys={_audioQueueSystem.Count}, video={_videoQueue.Count}");
+            _isFinalizing = true;
+
+            if (_audioWriterThread != null)
+            {
+                try { _audioWriterThread.Join(3000); } catch { }
+                _audioWriterThread = null;
+            }
+
+            _isFinalizing = false;
+
+            CleanupVideo();
 
             try { _sinkWriter?.Finalize(); }
             catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Ошибка финализации: {ex.Message}"); }
 
+            CleanupAudio();
             CleanupSinkWriter();
             StatusText.Text = $"Файл сохранён: {_outputFilePath}";
         }
@@ -630,10 +807,8 @@ namespace ScreenRec
             _captureFpsCounter++;
             if (_captureFpsClock.ElapsedMilliseconds >= 1000)
             {
-                _captureFps = _captureFpsCounter;
                 _captureFpsCounter = 0;
                 _captureFpsClock.Restart();
-                System.Diagnostics.Debug.WriteLine($"WGC FPS: {_captureFps}");
             }
 
             var surface = frame.Surface;
@@ -672,49 +847,44 @@ namespace ScreenRec
                 {
                     try
                     {
-                        WriteFrameToSink(surface, currentSampleTime);
-                        _lastVideoSampleTime = currentSampleTime;
+                        var access = surface.As<IDirect3DDxgiInterfaceAccess>();
+                        var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
+                        var sourceTexture = new ID3D11Texture2D(texturePtr);
+
+                        var desc = sourceTexture.Description;
+                        desc.Usage = ResourceUsage.Default;
+                        desc.BindFlags = BindFlags.ShaderResource;
+                        desc.CPUAccessFlags = CpuAccessFlags.None;
+                        desc.MiscFlags = ResourceOptionFlags.None;
+
+                        var copyTexture = _nativeDevice!.CreateTexture2D(desc);
+                        _nativeDevice.ImmediateContext.CopyResource(copyTexture, sourceTexture);
+                        sourceTexture.Dispose();
+
+                        var frameToQueue = new VideoFrame(copyTexture, _lastVideoSampleTime + _frameDuration, _frameDuration);
+
+                        if (!_videoQueue.TryAdd(frameToQueue))
+                        {
+                            if (_videoQueue.TryTake(out var old)) { try { old.Texture.Dispose(); } catch { } }
+                            _videoQueue.TryAdd(frameToQueue);
+                        }
+
+                        _lastVideoSampleTime += _frameDuration;
                     }
                     catch (Exception ex)
                     {
-                        System.Diagnostics.Debug.WriteLine($"Ошибка записи кадра: {ex.Message}");
+                        System.Diagnostics.Debug.WriteLine($"Ошибка постановки кадра: {ex.Message}");
                     }
                 }
             }
         }
-
-        private void WriteFrameToSink(Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface surface, long sampleTime)
-        {
-            var access = surface.As<IDirect3DDxgiInterfaceAccess>();
-            var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
-            using var texture = new ID3D11Texture2D(texturePtr);
-
-            using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(
-                typeof(ID3D11Texture2D).GUID, texture, 0, false);
-
-            buffer.CurrentLength = buffer.MaxLength;
-
-            using var sample = MediaFactory.MFCreateSample();
-            sample.AddBuffer(buffer);
-
-            sample.SampleTime = sampleTime;
-            sample.SampleDuration = _frameDuration;
-
-            _sinkWriter!.WriteSample(_streamIndex, sample);
-        }
-
-        private static long PackLong(int high, int low)
-        {
-            return ((long)high << 32) | (uint)low;
-        }
-
-        // --- Закрытие ---
 
         protected override void OnClosed(EventArgs e)
         {
             if (_isRecording)
                 StopRecording();
 
+            CleanupVideo();
             CleanupAudio();
 
             _timerTick?.Stop();
@@ -734,8 +904,6 @@ namespace ScreenRec
 
             base.OnClosed(e);
         }
-
-        // --- GraphicsCaptureItem для монитора ---
 
         [ComImport]
         [Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
@@ -762,8 +930,6 @@ namespace ScreenRec
             Marshal.Release(itemPointer);
             return item;
         }
-
-        // --- D3D11 device interop ---
 
         [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true)]
         private static extern uint CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
@@ -856,6 +1022,7 @@ namespace ScreenRec
                 return null;
             }
         }
+
         public void Dispose()
         {
             _stagingTexture?.Dispose();
