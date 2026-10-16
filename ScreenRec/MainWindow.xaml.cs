@@ -2,6 +2,7 @@
 using NAudio.MediaFoundation;
 using NAudio.Wave;
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -78,7 +79,10 @@ namespace ScreenRec
         private MediaFoundationResampler? _micResampler;
         private MediaFoundationResampler? _systemResampler;
 
-        private Thread? _audioPumpThread;
+        // --- Аудио-конвейер: отдельная очередь и поток для записи в MF ---
+        private Thread? _audioCaptureThread;   // читает из ресемплера → кладёт в очередь
+        private Thread? _audioWriterThread;    // читает из очереди → пишет в SinkWriter
+        private ConcurrentQueue<byte[]> _audioQueue = new();
         private volatile bool _audioPumpRunning = false;
         private int _audioStreamIndex = -1;
         private long _audioSampleCount = 0;
@@ -327,7 +331,7 @@ namespace ScreenRec
             }
         }
 
-        // --- Захват аудио ---
+        // --- Захват аудио с разделением на два потока (читатель + писатель) ---
 
         private void StartAudioCapture()
         {
@@ -335,6 +339,8 @@ namespace ScreenRec
             bool useSystem = _settings.AudioMode == AudioMode.System || _settings.AudioMode == AudioMode.Both;
 
             var targetFormat = new WaveFormat(AUDIO_SAMPLE_RATE, 16, AUDIO_CHANNELS);
+
+            _audioQueue = new ConcurrentQueue<byte[]>();
 
             if (useMic)
             {
@@ -344,7 +350,6 @@ namespace ScreenRec
                 System.Diagnostics.Debug.WriteLine($"Микрофон: {nativeFormat.SampleRate} Гц, " +
                     $"{nativeFormat.BitsPerSample} бит, {nativeFormat.Channels} каналов, {nativeFormat.Encoding}");
 
-                // ReadFully = false — буфер отдаёт только реальные данные
                 _micNativeBuffer = new BufferedWaveProvider(nativeFormat, TimeSpan.FromMilliseconds(300))
                 {
                     ReadFully = false,
@@ -398,20 +403,26 @@ namespace ScreenRec
                 _systemCapture.StartRecording();
             }
 
+            // Поток-читатель: забирает данные из ресемплера и складывает в очередь
             _audioPumpRunning = true;
-            _audioPumpThread = new Thread(AudioPumpLoop) { IsBackground = true, Name = "AudioPump" };
-            _audioPumpThread.Start();
+            _audioCaptureThread = new Thread(AudioCaptureLoop) { IsBackground = true, Name = "AudioCapture" };
+            _audioCaptureThread.Start();
+
+            // Поток-писатель: забирает данные из очереди и пишет в SinkWriter
+            _audioWriterThread = new Thread(AudioWriterLoop) { IsBackground = true, Name = "AudioWriter" };
+            _audioWriterThread.Start();
         }
 
-        private void AudioPumpLoop()
+        private void AudioCaptureLoop()
         {
-            var readBuffer = new byte[1920]; // ~10 мс при 48 кГц/16 бит/стерео
+            // Читаем блоками по ~50 мс (9600 байт при 48 кГц / 16 бит / стерео)
+            var readBuffer = new byte[9600];
 
             while (_audioPumpRunning)
             {
                 try
                 {
-                    if (_sinkWriter == null || !_isRecording)
+                    if (!_isRecording)
                     {
                         Thread.Sleep(5);
                         continue;
@@ -424,17 +435,54 @@ namespace ScreenRec
 
                     if (bytesRead > 0)
                     {
-                        WriteAudioBytes(readBuffer, bytesRead);
+                        // Копируем только реально прочитанные байты
+                        var chunk = new byte[bytesRead];
+                        Buffer.BlockCopy(readBuffer, 0, chunk, 0, bytesRead);
+
+                        // Ограничиваем очередь, чтобы не росла бесконечно
+                        if (_audioQueue.Count < 100)
+                        {
+                            _audioQueue.Enqueue(chunk);
+                        }
                     }
                     else
                     {
-                        // Нет данных — не пишем тишину, просто ждём
                         Thread.Sleep(1);
                     }
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка аудио-пумпа: {ex.Message}");
+                    System.Diagnostics.Debug.WriteLine($"Ошибка аудио-читателя: {ex.Message}");
+                    Thread.Sleep(5);
+                }
+            }
+        }
+
+        private void AudioWriterLoop()
+        {
+            while (_audioPumpRunning)
+            {
+                try
+                {
+                    if (_sinkWriter == null || _audioStreamIndex < 0)
+                    {
+                        Thread.Sleep(5);
+                        continue;
+                    }
+
+                    if (_audioQueue.TryDequeue(out var chunk))
+                    {
+                        WriteAudioBytes(chunk, chunk.Length);
+                    }
+                    else
+                    {
+                        // Очередь пуста — короткая пауза, чтобы не жечь CPU
+                        Thread.Sleep(1);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Ошибка аудио-писателя: {ex.Message}");
                     Thread.Sleep(5);
                 }
             }
@@ -465,10 +513,17 @@ namespace ScreenRec
         private void CleanupAudio()
         {
             _audioPumpRunning = false;
-            if (_audioPumpThread != null)
+
+            if (_audioCaptureThread != null)
             {
-                try { _audioPumpThread.Join(500); } catch { }
-                _audioPumpThread = null;
+                try { _audioCaptureThread.Join(500); } catch { }
+                _audioCaptureThread = null;
+            }
+
+            if (_audioWriterThread != null)
+            {
+                try { _audioWriterThread.Join(500); } catch { }
+                _audioWriterThread = null;
             }
 
             if (_micCapture != null)
@@ -492,6 +547,7 @@ namespace ScreenRec
 
             _micNativeBuffer = null;
             _systemNativeBuffer = null;
+            _audioQueue = new ConcurrentQueue<byte[]>();
             _audioStreamIndex = -1;
         }
 
@@ -550,12 +606,13 @@ namespace ScreenRec
                 var bitmap = _stagingHelper.CopyToBitmap(surface);
                 if (bitmap != null)
                 {
-                    Dispatcher.Invoke(() =>
+                    // BeginInvoke — не блокируем поток захвата, пока UI занят
+                    Dispatcher.BeginInvoke(new Action(() =>
                     {
                         PreviewImage.Source = bitmap;
                         if (!_isRecording)
                             StatusText.Text = $"Предпросмотр — кадров: {_frameCount}";
-                    });
+                    }));
                 }
             }
 
