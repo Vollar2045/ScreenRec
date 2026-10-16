@@ -27,19 +27,30 @@
                 </StackPanel>
             </TabItem>
 
-            <!-- Вкладка "Видео" -->
             <TabItem Header="Видео">
                 <StackPanel Margin="15">
-                    <TextBlock Text="Настройки видео" FontWeight="Bold" Margin="0,0,0,10"/>
-                    <TextBlock Text="Будут добавлены позже:"
-                               Foreground="Gray" FontStyle="Italic"/>
-                    <TextBlock Text="— Выбор источника (монитор / окно / область)"/>
-                    <TextBlock Text="— Частота кадров (FPS)"/>
-                    <TextBlock Text="— Разрешение"/>
+                    <TextBlock Text="Источник захвата:" FontWeight="Bold" Margin="0,0,0,10"/>
+
+                    <RadioButton x:Name="VideoFullScreen" GroupName="Video"
+                     Content="Весь экран" Margin="0,5"
+                     Checked="VideoFullScreen_Checked"/>
+                    <RadioButton x:Name="VideoRegion" GroupName="Video"
+                     Content="Область экрана" Margin="0,5"
+                     Checked="VideoRegion_Checked"/>
+
+                    <StackPanel Orientation="Horizontal" Margin="20,10,0,0">
+                        <Button x:Name="SelectRegionBtn" Content="Выбрать область"
+                    Width="150" Height="30"
+                    Click="SelectRegionBtn_Click"
+                    IsEnabled="False"/>
+                        <TextBlock x:Name="RegionInfoText" Margin="15,0,0,0"
+                       VerticalAlignment="Center" FontStyle="Italic"
+                       Foreground="Gray"
+                       Text="Область не выбрана"/>
+                    </StackPanel>
                 </StackPanel>
             </TabItem>
 
-            <!-- Вкладка "Формат" -->
             <TabItem Header="Формат">
                 <StackPanel Margin="15">
                     <TextBlock Text="Формат файла:" FontWeight="Bold" Margin="0,0,0,10"/>

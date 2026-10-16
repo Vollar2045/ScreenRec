@@ -30,7 +30,11 @@
         // --- Формат ---
         public string Format { get; set; } = "MP4"; // "MP4" или "3GP"
         public int Bitrate { get; set; } = 8_000_000;
-
+        public bool UseRegion { get; set; } = false;
+        public int RegionX { get; set; } = 0;
+        public int RegionY { get; set; } = 0;
+        public int RegionWidth { get; set; } = 0;
+        public int RegionHeight { get; set; } = 0;
         public AppSettings Clone()
         {
             return new AppSettings
@@ -39,7 +43,12 @@
                 Fps = this.Fps,
                 VideoSource = this.VideoSource,
                 Format = this.Format,
-                Bitrate = this.Bitrate
+                Bitrate = this.Bitrate,
+                UseRegion = this.UseRegion,
+                RegionX = this.RegionX,
+                RegionY = this.RegionY,
+                RegionWidth = this.RegionWidth,
+                RegionHeight = this.RegionHeight
             };
         }
     }

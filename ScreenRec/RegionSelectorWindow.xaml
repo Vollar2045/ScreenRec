@@ -1,0 +1,24 @@
+﻿<Window x:Class="ScreenRec.RegionSelectorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Выбор области"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="#40000000"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        Cursor="Cross">
+    <Grid>
+        <Canvas x:Name="SelectionCanvas">
+            <Rectangle x:Name="SelectionRect"
+                       Stroke="Red" StrokeThickness="2"
+                       Fill="#30FF0000"
+                       Visibility="Collapsed"/>
+            <TextBlock x:Name="SizeText"
+                       Background="Black" Foreground="White"
+                       Padding="5,2" FontSize="14"
+                       Visibility="Collapsed"/>
+        </Canvas>
+    </Grid>
+</Window>
