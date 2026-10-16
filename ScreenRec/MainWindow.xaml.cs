@@ -82,7 +82,10 @@ namespace ScreenRec
         private WasapiCapture? _micCapture;
         private WasapiLoopbackCapture? _systemCapture;
 
-        private ConcurrentQueue<byte[]> _audioQueue = new();
+        // Две отдельные очереди: для микрофона и системного звука
+        private ConcurrentQueue<byte[]> _audioQueueMic = new();
+        private ConcurrentQueue<byte[]> _audioQueueSystem = new();
+
         private Thread? _audioWriterThread;
         private volatile bool _audioPumpRunning = false;
         private int _audioStreamIndex = -1;
@@ -311,7 +314,8 @@ namespace ScreenRec
                         _sinkWriter.SetInputMediaType(_audioStreamIndex, audioTypeIn, null);
                     }
 
-                    _audioQueue = new ConcurrentQueue<byte[]>();
+                    _audioQueueMic = new ConcurrentQueue<byte[]>();
+                    _audioQueueSystem = new ConcurrentQueue<byte[]>();
                     StartAudioCapture();
                 }
 
@@ -364,7 +368,8 @@ namespace ScreenRec
                 _micCapture.DataAvailable += OnMicDataAvailable;
                 _micCapture.StartRecording();
             }
-            else if (useSystem)
+
+            if (useSystem)
             {
                 _systemCapture = new WasapiLoopbackCapture();
                 var fmt = _systemCapture.WaveFormat;
@@ -386,7 +391,7 @@ namespace ScreenRec
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
-                if (pcm16.Length > 0 && _audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
+                if (pcm16.Length > 0 && _audioQueueMic.Count < 200) _audioQueueMic.Enqueue(pcm16);
             }
             catch (Exception ex)
             {
@@ -400,7 +405,7 @@ namespace ScreenRec
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
-                if (pcm16.Length > 0 && _audioQueue.Count < 200) _audioQueue.Enqueue(pcm16);
+                if (pcm16.Length > 0 && _audioQueueSystem.Count < 200) _audioQueueSystem.Enqueue(pcm16);
             }
             catch (Exception ex)
             {
@@ -433,6 +438,9 @@ namespace ScreenRec
 
         private void AudioWriterLoop()
         {
+            bool useMic = _settings.AudioMode == AudioMode.Microphone || _settings.AudioMode == AudioMode.Both;
+            bool useSystem = _settings.AudioMode == AudioMode.System || _settings.AudioMode == AudioMode.Both;
+
             while (_audioPumpRunning)
             {
                 try
@@ -443,20 +451,63 @@ namespace ScreenRec
                         continue;
                     }
 
-                    if (_audioQueue.TryDequeue(out var chunk))
+                    // --- Режим "Both": микшируем микрофон и систему ---
+                    if (useMic && useSystem)
                     {
-                        WriteAudioBytes(chunk, chunk.Length);
+                        byte[] micChunk = _audioQueueMic.TryDequeue(out var m) ? m : _silenceChunk;
+                        byte[] sysChunk = _audioQueueSystem.TryDequeue(out var s) ? s : _silenceChunk;
 
-                        // Спим столько, сколько длится этот чанк в реальном времени.
-                        // Это привязывает скорость записи к реальному времени.
-                        int sleepMs = (int)(1000L * chunk.Length / AUDIO_BYTES_PER_SECOND);
+                        int maxLen = Math.Max(micChunk.Length, sysChunk.Length);
+                        int mixLen = (maxLen / 4) * 4;
+
+                        if (mixLen <= 0)
+                        {
+                            Thread.Sleep(5);
+                            continue;
+                        }
+
+                        byte[] mixed = new byte[mixLen];
+
+                        for (int i = 0; i + 1 < mixLen; i += 2)
+                        {
+                            short a = (i + 1 < micChunk.Length)
+                                ? BitConverter.ToInt16(micChunk, i)
+                                : (short)0;
+                            short b = (i + 1 < sysChunk.Length)
+                                ? BitConverter.ToInt16(sysChunk, i)
+                                : (short)0;
+
+                            int sum = a + b;
+                            if (sum > short.MaxValue) sum = short.MaxValue;
+                            if (sum < short.MinValue) sum = short.MinValue;
+
+                            short mixedSample = (short)sum;
+                            mixed[i] = (byte)(mixedSample & 0xFF);
+                            mixed[i + 1] = (byte)((mixedSample >> 8) & 0xFF);
+                        }
+
+                        WriteAudioBytes(mixed, mixed.Length);
+
+                        int sleepMs = (int)(1000L * mixLen / AUDIO_BYTES_PER_SECOND);
                         if (sleepMs > 0) Thread.Sleep(sleepMs);
                     }
+                    // --- Режим "только микрофон" или "только система" ---
                     else
                     {
-                        // Очередь пуста — источник молчит. Пишем чанк тишины и спим его длительность.
-                        WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
-                        Thread.Sleep(10);
+                        var queue = useMic ? _audioQueueMic : _audioQueueSystem;
+
+                        if (queue.TryDequeue(out var chunk))
+                        {
+                            WriteAudioBytes(chunk, chunk.Length);
+
+                            int sleepMs = (int)(1000L * chunk.Length / AUDIO_BYTES_PER_SECOND);
+                            if (sleepMs > 0) Thread.Sleep(sleepMs);
+                        }
+                        else
+                        {
+                            WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
+                            Thread.Sleep(10);
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -483,7 +534,6 @@ namespace ScreenRec
 
             long sampleDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
 
-            // Простой монотонный счётчик — таймстемп растёт ровно на длительность чанка
             sample.SampleTime = _lastAudioSampleTime;
             sample.SampleDuration = sampleDuration;
             _lastAudioSampleTime += sampleDuration;
@@ -494,7 +544,7 @@ namespace ScreenRec
         private void CleanupAudio()
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (_audioQueue.Count > 0 && sw.ElapsedMilliseconds < 1500)
+            while ((_audioQueueMic.Count > 0 || _audioQueueSystem.Count > 0) && sw.ElapsedMilliseconds < 1500)
             {
                 Thread.Sleep(10);
             }
@@ -523,7 +573,8 @@ namespace ScreenRec
                 _systemCapture = null;
             }
 
-            _audioQueue = new ConcurrentQueue<byte[]>();
+            _audioQueueMic = new ConcurrentQueue<byte[]>();
+            _audioQueueSystem = new ConcurrentQueue<byte[]>();
             _audioStreamIndex = -1;
         }
 
