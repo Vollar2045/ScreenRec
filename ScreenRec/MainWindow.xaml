@@ -12,17 +12,19 @@
         <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="10">
             <Button x:Name="RecordBtn" Content="Начать запись"
             Width="150" Height="32" Click="RecordBtn_Click"/>
-            <TextBlock x:Name="StatusText" Margin="20,0,0,0"
-               VerticalAlignment="Center" FontSize="14"
-               Text="Инициализация..."/>
+            <Button x:Name="PauseBtn" Content="Пауза"
+            Width="100" Height="32" Margin="10,0,0,0"
+            Click="PauseBtn_Click" IsEnabled="False"/>
             <Button x:Name="SettingsBtn" Content="Настройки"
             Width="120" Height="32" Margin="10,0,0,0"
             Click="SettingsBtn_Click"/>
+            <TextBlock x:Name="StatusText" Margin="20,0,0,0"
+               VerticalAlignment="Center" FontSize="14"
+               Text="Готов к работе"/>
             <TextBlock x:Name="TimerText" Margin="20,0,0,0"
-           VerticalAlignment="Center" FontSize="14" FontWeight="Bold"
-           Foreground="Red" Text=""/>
+               VerticalAlignment="Center" FontSize="14" FontWeight="Bold"
+               Foreground="Red" Text=""/>
         </StackPanel>
-
         <Border Grid.Row="1" Background="Black" Margin="10">
             <Image x:Name="PreviewImage" Stretch="Uniform"/>
         </Border>

@@ -80,6 +80,7 @@ namespace ScreenRec
         private StagingTextureHelper? _stagingHelper;
         private int _frameCount = 0;
         private bool _isRecording = false;
+        private bool _isPaused = false;
 
         // --- Media Foundation ---
         private IMFSinkWriter? _sinkWriter;
@@ -90,8 +91,6 @@ namespace ScreenRec
         private int _videoHeight;
         private int _encodedWidth;
         private int _encodedHeight;
-
-        // --- Счётчик кадров для FPS ---
         private long _videoFrameIndex = 0;
 
         // --- Секундомер ---
@@ -296,7 +295,9 @@ namespace ScreenRec
             _settings = settingsWindow.WorkingCopy;
 
             StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
-        }        
+        }
+
+        // --- Управление записью ---
 
         private void RecordBtn_Click(object sender, RoutedEventArgs e)
         {
@@ -304,6 +305,28 @@ namespace ScreenRec
                 StopRecording();
             else
                 StartRecording();
+        }
+
+        private void PauseBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_isRecording) return;
+
+            if (!_isPaused)
+            {
+                _isPaused = true;
+                _recordingClock.Stop();
+                PauseBtn.Content = "Продолжить";
+                StatusText.Text = "Пауза";
+                System.Diagnostics.Debug.WriteLine("=== ПАУЗА ===");
+            }
+            else
+            {
+                _isPaused = false;
+                _recordingClock.Start();
+                PauseBtn.Content = "Пауза";
+                StatusText.Text = "● Идёт запись";
+                System.Diagnostics.Debug.WriteLine("=== ВОЗОБНОВЛЕНИЕ ===");
+            }
         }
 
         private void StartRecording()
@@ -445,6 +468,7 @@ namespace ScreenRec
                 _audioExpectedRealtime = 0;
                 _isFinalizingAudio = false;
                 _isFinalizingVideo = false;
+                _isPaused = false;
 
                 _sinkWriter.BeginWriting();
                 _isRecording = true;
@@ -454,6 +478,8 @@ namespace ScreenRec
                 _videoWriterThread.Start();
 
                 RecordBtn.Content = "Остановить запись";
+                PauseBtn.IsEnabled = true;
+                PauseBtn.Content = "Пауза";
                 StatusText.Text = $"● Запись в {fileName} ({_videoWidth}x{_videoHeight}, {fps} FPS)";
 
                 _timerTick?.Start();
@@ -467,8 +493,10 @@ namespace ScreenRec
                     }
                     catch (Exception ex)
                     {
-                        System.Diagnostics.Debug.WriteLine($"IsCursorCaptureEnabled не поддерживается: {ex.Message}");
+                        System.Diagnostics.Debug.WriteLine($"Ошибка настройки курсора: {ex.Message}");
                     }
+
+                    try { _session.IsBorderRequired = true; } catch { }
                 }
             }
             catch (Exception ex)
@@ -599,7 +627,7 @@ namespace ScreenRec
 
         private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
         {
-            if (!_isRecording || e.BytesRecorded == 0) return;
+            if (!_isRecording || _isPaused || e.BytesRecorded == 0) return;
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
@@ -617,7 +645,7 @@ namespace ScreenRec
 
         private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
         {
-            if (!_isRecording || e.BytesRecorded == 0) return;
+            if (!_isRecording || _isPaused || e.BytesRecorded == 0) return;
             try
             {
                 var pcm16 = ConvertFloat32ToPcm16(e.Buffer, e.BytesRecorded);
@@ -663,6 +691,13 @@ namespace ScreenRec
                     if (_sinkWriter == null || _audioStreamIndex < 0)
                     {
                         Thread.Sleep(5);
+                        continue;
+                    }
+
+                    // --- ПАУЗА: не пишем аудио ---
+                    if (_isPaused && !_isFinalizingAudio)
+                    {
+                        Thread.Sleep(20);
                         continue;
                     }
 
@@ -818,7 +853,10 @@ namespace ScreenRec
             if (!_isRecording) return;
 
             _isRecording = false;
+            _isPaused = false;
             RecordBtn.Content = "Начать запись";
+            PauseBtn.IsEnabled = false;
+            PauseBtn.Content = "Пауза";
             StatusText.Text = "Предпросмотр активен";
 
             _timerTick?.Stop();
@@ -894,7 +932,7 @@ namespace ScreenRec
                     frame.ContentSize.Height);
             }
 
-            // --- Предпросмотр ---
+            // --- Предпросмотр (работает всегда, даже на паузе) ---
             int previewInterval = _isRecording ? 2 : 3;
             if (_frameCount % previewInterval == 0)
             {
@@ -912,8 +950,8 @@ namespace ScreenRec
                 }
             }
 
-            // --- Запись видео с дублированием кадров до 60 FPS ---
-            if (_isRecording && _sinkWriter != null)
+            // --- Запись видео с дублированием ---
+            if (_isRecording && !_isPaused && _sinkWriter != null)
             {
                 try
                 {
@@ -951,7 +989,6 @@ namespace ScreenRec
 
                         sourceTexture.Dispose();
 
-                        // Не дублируем больше 3 кадров за раз (защита от лагов)
                         long framesToWrite = Math.Min(missingFrames + 1, 3);
 
                         for (int i = 0; i < framesToWrite; i++)
