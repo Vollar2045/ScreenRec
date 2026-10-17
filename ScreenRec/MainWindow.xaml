@@ -35,10 +35,11 @@
             <Grid>
                 <Image x:Name="PreviewImage" Stretch="Uniform"
                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
-
                 <Canvas x:Name="AnnotationCanvas"
                         HorizontalAlignment="Center" VerticalAlignment="Center"
-                        IsHitTestVisible="True">
+                        Width="{Binding ActualWidth, ElementName=PreviewImage}"
+                        Height="{Binding ActualHeight, ElementName=PreviewImage}"
+                        ClipToBounds="True">
                     <TextBlock x:Name="AnnotationTextBlock"
                                Text=""
                                FontWeight="Bold"
