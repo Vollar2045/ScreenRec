@@ -13,12 +13,17 @@
     <AssemblyName>ScreenRec</AssemblyName>
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
-
+  <ItemGroup>
+    <None Remove="app.ico" />
+  </ItemGroup>
   <ItemGroup>    
     <PackageReference Include="NAudio" Version="3.1.0" />    
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />    
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
 	<PackageReference Include="Vortice.Direct2D1" Version="3.8.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="app.ico" />
   </ItemGroup>
 
 </Project>

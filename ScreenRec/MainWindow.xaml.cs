@@ -22,7 +22,7 @@ using Windows.Graphics.DirectX;
 using Windows.Graphics.DirectX.Direct3D11;
 using WinRT;
 using WinRT.Interop;
-using Color = System.Windows.Media.Color; // Фикс неоднозначности Color
+using Color = System.Windows.Media.Color;
 
 namespace ScreenRec
 {
@@ -69,12 +69,8 @@ namespace ScreenRec
 
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
-
         private const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
-
         private AppSettings _settings = new AppSettings();
-
-        // --- Захват ---
         private Direct3D11CaptureFramePool? _framePool;
         private GraphicsCaptureSession? _session;
         private ID3D11Device? _nativeDevice;
@@ -84,8 +80,6 @@ namespace ScreenRec
         private int _frameCount = 0;
         private bool _isRecording = false;
         private bool _isPaused = false;
-
-        // --- Media Foundation ---
         private IMFSinkWriter? _sinkWriter;
         private int _streamIndex = -1;
         private long _frameDuration = 333333;
@@ -95,41 +89,28 @@ namespace ScreenRec
         private int _encodedWidth;
         private int _encodedHeight;
         private long _videoFrameIndex = 0;
-
-        // --- Секундомер ---
         private System.Diagnostics.Stopwatch _recordingClock = new();
         private System.Windows.Threading.DispatcherTimer? _timerTick;
-
-        // --- Предпросмотр ---
         private Channel<BitmapSource> _previewChannel = Channel.CreateBounded<BitmapSource>(
             new BoundedChannelOptions(2) { FullMode = BoundedChannelFullMode.DropOldest });
         private Thread? _previewThread;
-
-        // --- Аннотация ---
         private bool _isDraggingAnnotation = false;
         private Point _annotationDragStart;
         private double _annotationStartX, _annotationStartY;
-        private AnnotationRenderer? _annotationRenderer; // Рендерер Direct2D
-
-        // --- Аудио ---
+        private AnnotationRenderer? _annotationRenderer;
         private const int AUDIO_SAMPLE_RATE = 48000;
         private const int AUDIO_CHANNELS = 2;
         private const int AUDIO_BYTES_PER_SECOND = 192000;
-
         private readonly byte[] _silenceChunk = new byte[1920];
         private long _lastAudioSampleTime = 0;
         private long _audioExpectedRealtime = 0;
-
         private WasapiCapture? _micCapture;
         private WasapiLoopbackCapture? _systemCapture;
-
         private const int MAX_AUDIO_QUEUE = 50;
         private const int MAX_VIDEO_QUEUE = 30;
-
         private BlockingCollection<byte[]> _audioQueueMic = new(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
         private BlockingCollection<byte[]> _audioQueueSystem = new(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
         private BlockingCollection<VideoFrame> _videoQueue = new(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
-
         private Thread? _audioWriterThread;
         private Thread? _videoWriterThread;
         private volatile bool _audioPumpRunning = false;
@@ -137,7 +118,6 @@ namespace ScreenRec
         private volatile bool _isFinalizingAudio = false;
         private volatile bool _isFinalizingVideo = false;
         private int _audioStreamIndex = -1;
-
         private bool _mfInitialized = false;
 
         public MainWindow()
@@ -158,18 +138,14 @@ namespace ScreenRec
                 MessageBox.Show($"Ошибка инициализации Media Foundation: {ex.Message}");
                 return;
             }
-
             _timerTick = new System.Windows.Threading.DispatcherTimer
             {
                 Interval = TimeSpan.FromMilliseconds(200)
             };
             _timerTick.Tick += TimerTick_Tick;
-
             _previewThread = new Thread(PreviewLoop) { IsBackground = true, Name = "PreviewLoop" };
             _previewThread.Start();
-
             await StartPreview();
-
             UpdateAnnotation();
         }
 
@@ -186,8 +162,6 @@ namespace ScreenRec
             }
         }
 
-        // --- Предпросмотр ---
-
         private async System.Threading.Tasks.Task StartPreview()
         {
             if (!GraphicsCaptureSession.IsSupported())
@@ -195,77 +169,60 @@ namespace ScreenRec
                 MessageBox.Show("Захват экрана не поддерживается.");
                 return;
             }
-
             var creationFlags = DeviceCreationFlags.BgraSupport;
             var result = D3D11.D3D11CreateDevice(
                 null, Vortice.Direct3D.DriverType.Hardware,
                 creationFlags, null, out _nativeDevice);
-
             if (result.Failure || _nativeDevice == null)
             {
                 result = D3D11.D3D11CreateDevice(
                     null, Vortice.Direct3D.DriverType.Warp,
                     creationFlags, null, out _nativeDevice);
-
                 if (result.Failure || _nativeDevice == null)
                 {
                     MessageBox.Show("Не удалось создать устройство Direct3D11.");
                     return;
                 }
             }
-
-            // Инициализация рендерера Direct2D для аннотаций
             _annotationRenderer = new AnnotationRenderer(_nativeDevice);
-
             using (var dxgiDevice = _nativeDevice.QueryInterface<IDXGIDevice>())
             {
                 _winrtDevice = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice);
             }
-
             POINT pt = new POINT { X = 0, Y = 0 };
             IntPtr monitorHandle = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
             _captureItem = CreateItemForMonitor(monitorHandle);
-
             if (_captureItem == null)
             {
                 StatusText.Text = "Не удалось получить элемент захвата";
                 return;
             }
-
             _framePool = Direct3D11CaptureFramePool.Create(
                 _winrtDevice,
                 DirectXPixelFormat.B8G8R8A8UIntNormalized,
                 40,
                 _captureItem.Size);
-
             _framePool.FrameArrived += OnFrameArrived;
-
             _session = _framePool.CreateCaptureSession(_captureItem);
-
             try
             {
                 var sessionPtr = Marshal.GetIUnknownForObject(_session);
                 var iid = new Guid("7C39D3B9-9C4E-4A15-9A9A-2D13F0B3F1A3");
                 var hr = Marshal.QueryInterface(sessionPtr, ref iid, out IntPtr session6Ptr);
-
                 if (hr == 0 && session6Ptr != IntPtr.Zero)
                 {
                     var session6 = (IGraphicsCaptureSession6)Marshal.GetObjectForIUnknown(session6Ptr);
                     session6.put_MinUpdateInterval(TimeSpan.Zero);
                     Marshal.Release(session6Ptr);
                 }
-
                 Marshal.Release(sessionPtr);
             }
             catch { }
-
             _session.StartCapture();
-
             try { _session.IsBorderRequired = false; } catch { }
 
             StatusText.Text = "Предпросмотр активен";
         }
-
         private void PreviewLoop()
         {
             while (true)
@@ -298,14 +255,10 @@ namespace ScreenRec
 
             var settingsWindow = new SettingsWindow(_settings) { Owner = this };
             settingsWindow.ShowDialog();
-
             _settings = settingsWindow.WorkingCopy;
-
             UpdateAnnotation();
             StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
         }
-
-        // --- Аннотация ---
 
         private void UpdateAnnotation()
         {
@@ -320,7 +273,6 @@ namespace ScreenRec
                 ResetAnnotationBtn.Visibility = Visibility.Visible;
                 AnnotationTextBlock.Text = _settings.AnnotationText;
                 AnnotationTextBlock.FontSize = _settings.AnnotationFontSize;
-
                 try
                 {
                     var color = (Color)ColorConverter.ConvertFromString(_settings.AnnotationColor);
@@ -330,40 +282,28 @@ namespace ScreenRec
                 {
                     AnnotationTextBlock.Foreground = Brushes.Red;
                 }
-
-                // Координаты из процентов в DIP текущего Canvas
                 double canvasW = AnnotationCanvas.ActualWidth;
                 double canvasH = AnnotationCanvas.ActualHeight;
-
                 if (canvasW > 0 && canvasH > 0)
                 {
                     Canvas.SetLeft(AnnotationTextBlock, _settings.AnnotationXPercent * canvasW);
                     Canvas.SetTop(AnnotationTextBlock, _settings.AnnotationYPercent * canvasH);
                 }
             }
-
             UpdateRendererSettings();
         }
-
         private void UpdateRendererSettings()
         {
             if (_annotationRenderer == null) return;
-
-            // Принудительно обновляем layout, чтобы ActualWidth/ActualHeight
-            // были актуальными даже после Maximize
             PreviewImage.UpdateLayout();
             AnnotationCanvas.UpdateLayout();
-
             float videoX = 0;
             float videoY = 0;
             float scaledFontSize = _settings.AnnotationFontSize;
-
             if (PreviewImage.ActualWidth > 0 && PreviewImage.ActualHeight > 0)
             {
                 double scaleX = _videoWidth > 0 ? (_videoWidth / PreviewImage.ActualWidth) : 1.0;
                 double scaleY = _videoHeight > 0 ? (_videoHeight / PreviewImage.ActualHeight) : 1.0;
-
-                // Пересчитываем проценты в пиксели видео
                 videoX = (float)(_settings.AnnotationXPercent * _videoWidth);
                 videoY = (float)(_settings.AnnotationYPercent * _videoHeight);
 
@@ -374,7 +314,6 @@ namespace ScreenRec
                 videoX = 0;
                 videoY = 0;
             }
-
             _annotationRenderer.UpdateSettings(
                 _settings.AnnotationText,
                 videoX,
@@ -390,7 +329,6 @@ namespace ScreenRec
             UpdateAnnotation();
             StatusText.Text = "Аннотация возвращена";
         }
-
         private void AnnotationTextBlock_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
             _isDraggingAnnotation = true;
@@ -400,39 +338,29 @@ namespace ScreenRec
             AnnotationTextBlock.CaptureMouse();
             e.Handled = true;
         }
-
         private void AnnotationTextBlock_MouseMove(object sender, MouseEventArgs e)
         {
             if (!_isDraggingAnnotation) return;
-
             var current = e.GetPosition(AnnotationCanvas);
             double dx = current.X - _annotationDragStart.X;
             double dy = current.Y - _annotationDragStart.Y;
-
             Canvas.SetLeft(AnnotationTextBlock, _annotationStartX + dx);
             Canvas.SetTop(AnnotationTextBlock, _annotationStartY + dy);
         }
-
         private void AnnotationTextBlock_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
             if (!_isDraggingAnnotation) return;
             _isDraggingAnnotation = false;
             AnnotationTextBlock.ReleaseMouseCapture();
-
             double canvasW = AnnotationCanvas.ActualWidth;
             double canvasH = AnnotationCanvas.ActualHeight;
-
             if (canvasW > 0 && canvasH > 0)
             {
-                // Сохраняем в процентах
                 _settings.AnnotationXPercent = Canvas.GetLeft(AnnotationTextBlock) / canvasW;
                 _settings.AnnotationYPercent = Canvas.GetTop(AnnotationTextBlock) / canvasH;
-
-                // Ограничиваем от 0 до 1
                 _settings.AnnotationXPercent = Math.Max(0, Math.Min(1, _settings.AnnotationXPercent));
                 _settings.AnnotationYPercent = Math.Max(0, Math.Min(1, _settings.AnnotationYPercent));
             }
-
             UpdateRendererSettings();
         }
         private void PreviewContainer_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -450,6 +378,7 @@ namespace ScreenRec
             }));
         }
 
+
         private void RecordBtn_Click(object sender, RoutedEventArgs e)
         {
             if (_isRecording) StopRecording();
@@ -459,7 +388,6 @@ namespace ScreenRec
         private void PauseBtn_Click(object sender, RoutedEventArgs e)
         {
             if (!_isRecording) return;
-
             if (!_isPaused)
             {
                 _isPaused = true;
@@ -483,22 +411,18 @@ namespace ScreenRec
                 MessageBox.Show("Предпросмотр ещё не готов.");
                 return;
             }
-
             try
             {
                 string videoFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ScreenRec");
                 Directory.CreateDirectory(videoFolder);
-
                 string extension = _settings.Format switch
                 {
                     "3GP" => ".3gp",
                     "M4V" => ".m4v",
                     _ => ".mp4"
                 };
-
                 string fileName = $"recording_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}{extension}";
                 _outputFilePath = Path.Combine(videoFolder, fileName);
-
                 if (_settings.UseRegion && _settings.RegionWidth > 0 && _settings.RegionHeight > 0)
                 {
                     _videoWidth = _settings.RegionWidth;
@@ -509,49 +433,36 @@ namespace ScreenRec
                     _videoWidth = _stagingHelper.Width;
                     _videoHeight = _stagingHelper.Height;
                 }
-
                 _encodedWidth = Math.Min(_videoWidth, 1920) & ~1;
                 _encodedHeight = Math.Min(_videoHeight, 1080) & ~1;
-
                 int fps = _settings.Fps;
                 if (fps <= 0) fps = 30;
                 _frameDuration = 10_000_000L / fps;
-
-                UpdateRendererSettings(); // Обновляем масштаб под новое разрешение
-
+                UpdateRendererSettings();
                 using (var attributes = MediaFactory.MFCreateAttributes(1))
                 {
                     attributes.Set(MediaFoundationAttributes.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
                     attributes.Set(MediaFoundationAttributes.MF_SINK_WRITER_DISABLE_THROTTLING, 1);
                     _sinkWriter = MediaFactory.MFCreateSinkWriterFromURL(_outputFilePath, null, attributes);
                 }
-
-                // A.1: Видео-поток
                 using (var mediaTypeOut = MediaFactory.MFCreateMediaType())
                 {
                     mediaTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.H264);
-
                     int videoBitrate = (_settings.Format == "3GP") ? 2_000_000 : (fps >= 60 ? 14_000_000 : 8_000_000);
-
                     mediaTypeOut.Set(MediaTypeAttributeKeys.AvgBitrate, videoBitrate);
                     mediaTypeOut.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
                     MediaFactory.MFSetAttributeSize(mediaTypeOut, MediaTypeAttributeKeys.FrameSize, (uint)_encodedWidth, (uint)_encodedHeight);
                     MediaFactory.MFSetAttributeRatio(mediaTypeOut, MediaTypeAttributeKeys.FrameRate, (uint)fps, 1);
                     MediaFactory.MFSetAttributeRatio(mediaTypeOut, MediaTypeAttributeKeys.PixelAspectRatio, 1, 1);
-
                     try { mediaTypeOut.Set(MediaTypeAttributeKeys.Mpeg2Profile, (uint)100); }
                     catch { }
-
                     _streamIndex = _sinkWriter.AddStream(mediaTypeOut);
                 }
-
-                // A.2: Аудио-поток
                 bool needAudio = _settings.AudioMode != AudioMode.None;
                 if (needAudio)
                 {
-                    using (var audioTypeOut = MediaFactory.MFCreateMediaType())
-                    {
+                    using (var audioTypeOut = MediaFactory.MFCreateMediaType())                    {
                         audioTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
                         audioTypeOut.Set(MediaTypeAttributeKeys.Subtype, new Guid("00001610-0000-0010-8000-00AA00389B71"));
                         audioTypeOut.Set(MediaTypeAttributeKeys.AudioNumChannels, AUDIO_CHANNELS);
@@ -562,8 +473,6 @@ namespace ScreenRec
                         _audioStreamIndex = _sinkWriter.AddStream(audioTypeOut);
                     }
                 }
-
-                // B.1: Видео входной тип
                 using (var mediaTypeIn = MediaFactory.MFCreateMediaType())
                 {
                     mediaTypeIn.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
@@ -575,8 +484,6 @@ namespace ScreenRec
                     mediaTypeIn.Set(MediaTypeAttributeKeys.DefaultStride, _videoWidth * 4);
                     _sinkWriter.SetInputMediaType(_streamIndex, mediaTypeIn, null);
                 }
-
-                // B.2: Аудио входной тип
                 if (needAudio)
                 {
                     using (var audioTypeIn = MediaFactory.MFCreateMediaType())
@@ -591,14 +498,11 @@ namespace ScreenRec
                         audioTypeIn.Set(MediaTypeAttributeKeys.AllSamplesIndependent, 1);
                         _sinkWriter.SetInputMediaType(_audioStreamIndex, audioTypeIn, null);
                     }
-
                     _audioQueueMic = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
                     _audioQueueSystem = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), MAX_AUDIO_QUEUE);
                     StartAudioCapture();
                 }
-
                 _videoQueue = new BlockingCollection<VideoFrame>(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
-
                 _recordingClock.Restart();
                 _videoFrameIndex = 0;
                 _lastAudioSampleTime = 0;
@@ -606,21 +510,16 @@ namespace ScreenRec
                 _isFinalizingAudio = false;
                 _isFinalizingVideo = false;
                 _isPaused = false;
-
                 _sinkWriter.BeginWriting();
                 _isRecording = true;
-
                 _videoPumpRunning = true;
                 _videoWriterThread = new Thread(VideoWriterLoop) { IsBackground = true, Name = "VideoWriter" };
                 _videoWriterThread.Start();
-
                 RecordBtn.Content = "Остановить запись";
                 PauseBtn.IsEnabled = true;
                 PauseBtn.Content = "Пауза";
                 StatusText.Text = $"● Запись в {fileName} ({_videoWidth}x{_videoHeight}, {fps} FPS)";
-
                 _timerTick?.Start();
-
                 if (_session != null)
                 {
                     try { _session.IsCursorCaptureEnabled = _settings.CaptureCursor; } catch { }
@@ -634,6 +533,7 @@ namespace ScreenRec
                 CleanupVideo();
                 CleanupSinkWriter();
                 _isRecording = false;
+                RecordIndicator.Visibility = Visibility.Visible;
                 _timerTick?.Stop();
             }
         }
@@ -645,16 +545,13 @@ namespace ScreenRec
                 try
                 {
                     if (_sinkWriter == null || _streamIndex < 0) { Thread.Sleep(2); continue; }
-
                     int timeout = _isFinalizingVideo ? 0 : 10;
-
                     if (_videoQueue.TryTake(out var frame, timeout))
                     {
                         try
                         {
                             using var buffer = MediaFactory.MFCreateDXGISurfaceBuffer(
                                 typeof(ID3D11Texture2D).GUID, frame.Texture, 0, false);
-
                             buffer.CurrentLength = buffer.MaxLength;
                             using var sample = MediaFactory.MFCreateSample();
                             sample.AddBuffer(buffer);
@@ -675,7 +572,6 @@ namespace ScreenRec
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"VideoWriter: {ex.Message}"); Thread.Sleep(5); }
             }
         }
-
         private void CleanupVideo()
         {
             _isFinalizingVideo = true;
@@ -683,19 +579,15 @@ namespace ScreenRec
             while (_videoQueue.Count > 0 && sw.ElapsedMilliseconds < 2000) { Thread.Sleep(10); }
             _isFinalizingVideo = false;
             _videoPumpRunning = false;
-
             if (_videoWriterThread != null) { try { _videoWriterThread.Join(1000); } catch { } _videoWriterThread = null; }
-
             while (_videoQueue.TryTake(out var frame)) { try { frame.Texture.Dispose(); } catch { } }
             _videoQueue.Dispose();
             _videoQueue = new BlockingCollection<VideoFrame>(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
         }
-
         private void StartAudioCapture()
         {
             bool useMic = _settings.AudioMode == AudioMode.Microphone || _settings.AudioMode == AudioMode.Both;
             bool useSystem = _settings.AudioMode == AudioMode.System || _settings.AudioMode == AudioMode.Both;
-
             if (useMic)
             {
                 _micCapture = new WasapiCapture();
@@ -708,12 +600,10 @@ namespace ScreenRec
                 _systemCapture.DataAvailable += OnSystemDataAvailable;
                 _systemCapture.StartRecording();
             }
-
             _audioPumpRunning = true;
             _audioWriterThread = new Thread(AudioWriterLoop) { IsBackground = true, Name = "AudioWriter" };
             _audioWriterThread.Start();
         }
-
         private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
         {
             if (!_isRecording || _isPaused || e.BytesRecorded == 0) return;
@@ -731,7 +621,6 @@ namespace ScreenRec
             }
             catch { }
         }
-
         private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
         {
             if (!_isRecording || _isPaused || e.BytesRecorded == 0) return;
@@ -749,7 +638,6 @@ namespace ScreenRec
             }
             catch { }
         }
-
         private static byte[] ConvertFloat32ToPcm16(byte[] input, int bytesRecorded)
         {
             int sampleCount = bytesRecorded / 4;
@@ -765,7 +653,6 @@ namespace ScreenRec
             }
             return output;
         }
-
         private void AudioWriterLoop()
         {
             bool useMic = _settings.AudioMode == AudioMode.Microphone || _settings.AudioMode == AudioMode.Both;
@@ -804,7 +691,6 @@ namespace ScreenRec
                         int maxLen = Math.Max(micChunk.Length, sysChunk.Length);
                         int mixLen = (maxLen / 4) * 4;
                         if (mixLen <= 0) { Thread.Sleep(2); continue; }
-
                         byte[] mixed = new byte[mixLen];
                         for (int i = 0; i + 1 < mixLen; i += 2)
                         {
@@ -817,7 +703,6 @@ namespace ScreenRec
                             mixed[i] = (byte)(mixedSample & 0xFF);
                             mixed[i + 1] = (byte)((mixedSample >> 8) & 0xFF);
                         }
-
                         WriteAudioBytes(mixed, mixed.Length);
                         PreciseAudioSleep(mixLen);
                     }
@@ -839,7 +724,6 @@ namespace ScreenRec
                 catch { Thread.Sleep(5); }
             }
         }
-
         private void PreciseAudioSleep(int bytesCount)
         {
             long chunkDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
@@ -861,10 +745,8 @@ namespace ScreenRec
             Marshal.Copy(buffer, 0, destPtr, bytesCount);
             mediaBuffer.Unlock();
             mediaBuffer.CurrentLength = bytesCount;
-
             using var sample = MediaFactory.MFCreateSample();
             sample.AddBuffer(mediaBuffer);
-
             long sampleDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
             sample.SampleTime = _lastAudioSampleTime;
             sample.SampleDuration = sampleDuration;
@@ -888,62 +770,50 @@ namespace ScreenRec
         private void StopRecording()
         {
             if (!_isRecording) return;
-
+            RecordIndicator.Visibility = Visibility.Collapsed;
             _isRecording = false;
             _isPaused = false;
             RecordBtn.Content = "Начать запись";
             PauseBtn.IsEnabled = false;
             PauseBtn.Content = "Пауза";
             StatusText.Text = "Предпросмотр активен";
-
             _timerTick?.Stop();
             TimerText.Text = "";
-
             if (_session != null) { try { _session.IsBorderRequired = false; } catch { } }
             if (_micCapture != null) { try { _micCapture.StopRecording(); } catch { } }
             if (_systemCapture != null) { try { _systemCapture.StopRecording(); } catch { } }
-
             _isFinalizingAudio = true;
             if (_audioWriterThread != null) { try { _audioWriterThread.Join(3000); } catch { } _audioWriterThread = null; }
             _isFinalizingAudio = false;
-
             CleanupVideo();
-
             try
             {
                 for (int i = 0; i < 30; i++) WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
                 Thread.Sleep(200);
             }
             catch { }
-
             try { _sinkWriter?.Finalize(); } catch { }
-
             CleanupAudio();
             CleanupSinkWriter();
             StatusText.Text = $"Файл сохранён: {_outputFilePath}";
         }
-
         private void CleanupSinkWriter()
         {
             try { _sinkWriter?.Dispose(); } catch { }
             _sinkWriter = null;
             _streamIndex = -1;
         }
-
         private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
         {
             using var frame = sender.TryGetNextFrame();
             if (frame == null) return;
-
             _frameCount++;
             var surface = frame.Surface;
-
             if (_stagingHelper == null || _stagingHelper.Width != frame.ContentSize.Width || _stagingHelper.Height != frame.ContentSize.Height)
             {
                 _stagingHelper?.Dispose();
                 _stagingHelper = new StagingTextureHelper(_nativeDevice!, frame.ContentSize.Width, frame.ContentSize.Height);
             }
-
             int previewInterval = _isRecording ? 2 : 3;
             if (_frameCount % previewInterval == 0)
             {
@@ -954,7 +824,6 @@ namespace ScreenRec
                 }
                 catch { }
             }
-
             if (_isRecording && !_isPaused && _sinkWriter != null)
             {
                 try
@@ -962,15 +831,12 @@ namespace ScreenRec
                     long realTime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
                     long targetFrameIndex = realTime / _frameDuration;
                     long missingFrames = targetFrameIndex - _videoFrameIndex;
-
                     if (missingFrames >= 0)
                     {
                         var access = surface.As<IDirect3DDxgiInterfaceAccess>();
                         var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
                         var sourceTexture = new ID3D11Texture2D(texturePtr);
-
                         ID3D11Texture2D frameTexture;
-
                         if (_settings.UseRegion && _settings.RegionWidth > 0 && _settings.RegionHeight > 0)
                         {
                             frameTexture = StagingTextureHelper.CreateRegionTexture(
@@ -982,29 +848,22 @@ namespace ScreenRec
                         {
                             var desc = sourceTexture.Description;
                             desc.Usage = ResourceUsage.Default;
-                            desc.BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource; // ВАЖНО: RenderTarget для D2D
+                            desc.BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource;
                             desc.CPUAccessFlags = CpuAccessFlags.None;
                             desc.MiscFlags = ResourceOptionFlags.None;
-
                             frameTexture = _nativeDevice!.CreateTexture2D(desc);
                             _nativeDevice.ImmediateContext.CopyResource(frameTexture, sourceTexture);
                         }
-
                         sourceTexture.Dispose();
-
-                        // --- РЕНДЕРИНГ АННОТАЦИИ ---
                         if (!string.IsNullOrEmpty(_settings.AnnotationText) && _annotationRenderer != null)
                         {
                             _annotationRenderer.Render(frameTexture);
                         }
-
                         long framesToWrite = Math.Min(missingFrames + 1, 3);
-
                         for (int i = 0; i < framesToWrite; i++)
                         {
                             long targetTime = _videoFrameIndex * _frameDuration;
                             ID3D11Texture2D writeTexture;
-
                             if (i == framesToWrite - 1)
                             {
                                 writeTexture = frameTexture;
@@ -1016,13 +875,10 @@ namespace ScreenRec
                                 desc.BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource;
                                 desc.CPUAccessFlags = CpuAccessFlags.None;
                                 desc.MiscFlags = ResourceOptionFlags.None;
-
                                 writeTexture = _nativeDevice!.CreateTexture2D(desc);
                                 _nativeDevice.ImmediateContext.CopyResource(writeTexture, frameTexture);
                             }
-
                             var frameToQueue = new VideoFrame(writeTexture, targetTime, _frameDuration);
-
                             if (!_videoQueue.TryAdd(frameToQueue))
                             {
                                 if (_videoQueue.TryTake(out var old)) { try { old.Texture.Dispose(); } catch { } }
@@ -1035,7 +891,6 @@ namespace ScreenRec
                 catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Frame error: {ex.Message}"); }
             }
         }
-
         protected override void OnClosed(EventArgs e)
         {
             if (_isRecording) StopRecording();
@@ -1061,9 +916,7 @@ namespace ScreenRec
             IntPtr CreateForWindow([In] IntPtr window, [In] ref Guid iid);
             IntPtr CreateForMonitor([In] IntPtr monitor, [In] ref Guid iid);
         }
-
         private static readonly Guid GraphicsCaptureItemGuid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
-
         public static GraphicsCaptureItem? CreateItemForMonitor(IntPtr hmon)
         {
             var interop = GraphicsCaptureItem.As<IGraphicsCaptureItemInterop>();
@@ -1074,10 +927,8 @@ namespace ScreenRec
             Marshal.Release(itemPointer);
             return item;
         }
-
         [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true)]
         private static extern uint CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
-
         private static Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice CreateDirect3D11DeviceFromDXGIDevice(IDXGIDevice dxgiDevice)
         {
             var hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out var pUnknown);
@@ -1093,16 +944,13 @@ namespace ScreenRec
         private readonly ID3D11DeviceContext _context;
         private readonly ID3D11Texture2D _stagingTexture;
         private readonly int _stride;
-
         public int Width { get; }
         public int Height { get; }
-
         public StagingTextureHelper(ID3D11Device device, int width, int height)
         {
             _context = device.ImmediateContext;
             Width = width;
             Height = height;
-
             var desc = new Texture2DDescription
             {
                 Width = (uint)width,
@@ -1116,7 +964,6 @@ namespace ScreenRec
                 CPUAccessFlags = CpuAccessFlags.Read,
                 MiscFlags = ResourceOptionFlags.None
             };
-
             _stagingTexture = device.CreateTexture2D(desc);
             _stride = width * 4;
         }
@@ -1128,7 +975,6 @@ namespace ScreenRec
                 var access = surface.As<IDirect3DDxgiInterfaceAccess>();
                 var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
                 using var sourceTexture = new ID3D11Texture2D(texturePtr);
-
                 _context.CopyResource(_stagingTexture, sourceTexture);
                 var mapped = _context.Map(_stagingTexture, 0, MapMode.Read);
                 try
@@ -1150,7 +996,6 @@ namespace ScreenRec
             }
             catch { return null; }
         }
-
         public static ID3D11Texture2D CreateRegionTexture(
             ID3D11Device device,
             ID3D11Texture2D source,
@@ -1160,12 +1005,10 @@ namespace ScreenRec
             desc.Width = (uint)srcWidth;
             desc.Height = (uint)srcHeight;
             desc.Usage = ResourceUsage.Default;
-            desc.BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource; // ВАЖНО: RenderTarget для D2D
+            desc.BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource;
             desc.CPUAccessFlags = CpuAccessFlags.None;
             desc.MiscFlags = ResourceOptionFlags.None;
-
             var dst = device.CreateTexture2D(desc);
-
             var box = new Box
             {
                 Left = srcX,
@@ -1175,7 +1018,6 @@ namespace ScreenRec
                 Bottom = srcY + srcHeight,
                 Back = 1
             };
-
             device.ImmediateContext.CopySubresourceRegion(dst, 0, 0, 0, 0, source, 0, box);
             return dst;
         }
