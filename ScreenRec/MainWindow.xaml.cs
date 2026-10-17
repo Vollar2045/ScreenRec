@@ -90,7 +90,9 @@ namespace ScreenRec
         private int _videoHeight;
         private int _encodedWidth;
         private int _encodedHeight;
-        private long _lastVideoSampleTime = 0;
+
+        // --- Счётчик кадров для FPS ---
+        private long _videoFrameIndex = 0;
 
         // --- Секундомер ---
         private System.Diagnostics.Stopwatch _recordingClock = new();
@@ -127,9 +129,6 @@ namespace ScreenRec
         private volatile bool _isFinalizingAudio = false;
         private volatile bool _isFinalizingVideo = false;
         private int _audioStreamIndex = -1;
-
-        private int _captureFpsCounter = 0;
-        private System.Diagnostics.Stopwatch _captureFpsClock = System.Diagnostics.Stopwatch.StartNew();
 
         private bool _mfInitialized = false;
 
@@ -440,7 +439,7 @@ namespace ScreenRec
                 _videoQueue = new BlockingCollection<VideoFrame>(new ConcurrentQueue<VideoFrame>(), MAX_VIDEO_QUEUE);
 
                 _recordingClock.Restart();
-                _lastVideoSampleTime = 0;
+                _videoFrameIndex = 0;
                 _lastAudioSampleTime = 0;
                 _audioExpectedRealtime = 0;
                 _isFinalizingAudio = false;
@@ -873,13 +872,6 @@ namespace ScreenRec
 
             _frameCount++;
 
-            _captureFpsCounter++;
-            if (_captureFpsClock.ElapsedMilliseconds >= 1000)
-            {
-                _captureFpsCounter = 0;
-                _captureFpsClock.Restart();
-            }
-
             var surface = frame.Surface;
 
             if (_stagingHelper == null ||
@@ -911,54 +903,79 @@ namespace ScreenRec
                 }
             }
 
-            // --- Запись видео: таймстемп из РЕАЛЬНОГО времени ---
+            // --- Запись видео с дублированием кадров до 60 FPS ---
             if (_isRecording && _sinkWriter != null)
             {
                 try
                 {
                     long realTime = _recordingClock.ElapsedTicks * 10_000_000L / System.Diagnostics.Stopwatch.Frequency;
+                    long targetFrameIndex = realTime / _frameDuration;
 
-                    // Округляем до ближайшего кадра и пропускаем, если такой уже был
-                    long targetTime = (realTime / _frameDuration) * _frameDuration;
+                    long missingFrames = targetFrameIndex - _videoFrameIndex;
 
-                    if (targetTime <= _lastVideoSampleTime)
-                        return;
-
-                    _lastVideoSampleTime = targetTime;
-
-                    var access = surface.As<IDirect3DDxgiInterfaceAccess>();
-                    var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
-                    var sourceTexture = new ID3D11Texture2D(texturePtr);
-
-                    ID3D11Texture2D frameTexture;
-
-                    if (_settings.UseRegion && _settings.RegionWidth > 0 && _settings.RegionHeight > 0)
+                    if (missingFrames >= 0)
                     {
-                        frameTexture = StagingTextureHelper.CreateRegionTexture(
-                            _nativeDevice!, sourceTexture,
-                            _settings.RegionX, _settings.RegionY,
-                            _videoWidth, _videoHeight);
-                    }
-                    else
-                    {
-                        var desc = sourceTexture.Description;
-                        desc.Usage = ResourceUsage.Default;
-                        desc.BindFlags = BindFlags.ShaderResource;
-                        desc.CPUAccessFlags = CpuAccessFlags.None;
-                        desc.MiscFlags = ResourceOptionFlags.None;
+                        var access = surface.As<IDirect3DDxgiInterfaceAccess>();
+                        var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
+                        var sourceTexture = new ID3D11Texture2D(texturePtr);
 
-                        frameTexture = _nativeDevice!.CreateTexture2D(desc);
-                        _nativeDevice.ImmediateContext.CopyResource(frameTexture, sourceTexture);
-                    }
+                        ID3D11Texture2D frameTexture;
 
-                    sourceTexture.Dispose();
+                        if (_settings.UseRegion && _settings.RegionWidth > 0 && _settings.RegionHeight > 0)
+                        {
+                            frameTexture = StagingTextureHelper.CreateRegionTexture(
+                                _nativeDevice!, sourceTexture,
+                                _settings.RegionX, _settings.RegionY,
+                                _videoWidth, _videoHeight);
+                        }
+                        else
+                        {
+                            var desc = sourceTexture.Description;
+                            desc.Usage = ResourceUsage.Default;
+                            desc.BindFlags = BindFlags.ShaderResource;
+                            desc.CPUAccessFlags = CpuAccessFlags.None;
+                            desc.MiscFlags = ResourceOptionFlags.None;
 
-                    var frameToQueue = new VideoFrame(frameTexture, targetTime, _frameDuration);
+                            frameTexture = _nativeDevice!.CreateTexture2D(desc);
+                            _nativeDevice.ImmediateContext.CopyResource(frameTexture, sourceTexture);
+                        }
 
-                    if (!_videoQueue.TryAdd(frameToQueue))
-                    {
-                        if (_videoQueue.TryTake(out var old)) { try { old.Texture.Dispose(); } catch { } }
-                        _videoQueue.TryAdd(frameToQueue);
+                        sourceTexture.Dispose();
+
+                        // Не дублируем больше 3 кадров за раз (защита от лагов)
+                        long framesToWrite = Math.Min(missingFrames + 1, 3);
+
+                        for (int i = 0; i < framesToWrite; i++)
+                        {
+                            long targetTime = _videoFrameIndex * _frameDuration;
+
+                            ID3D11Texture2D writeTexture;
+                            if (i == framesToWrite - 1)
+                            {
+                                writeTexture = frameTexture;
+                            }
+                            else
+                            {
+                                var desc = frameTexture.Description;
+                                desc.Usage = ResourceUsage.Default;
+                                desc.BindFlags = BindFlags.ShaderResource;
+                                desc.CPUAccessFlags = CpuAccessFlags.None;
+                                desc.MiscFlags = ResourceOptionFlags.None;
+
+                                writeTexture = _nativeDevice!.CreateTexture2D(desc);
+                                _nativeDevice.ImmediateContext.CopyResource(writeTexture, frameTexture);
+                            }
+
+                            var frameToQueue = new VideoFrame(writeTexture, targetTime, _frameDuration);
+
+                            if (!_videoQueue.TryAdd(frameToQueue))
+                            {
+                                if (_videoQueue.TryTake(out var old)) { try { old.Texture.Dispose(); } catch { } }
+                                _videoQueue.TryAdd(frameToQueue);
+                            }
+
+                            _videoFrameIndex++;
+                        }
                     }
                 }
                 catch (Exception ex)
