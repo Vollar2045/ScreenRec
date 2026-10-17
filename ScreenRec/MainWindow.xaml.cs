@@ -8,6 +8,8 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -102,6 +104,11 @@ namespace ScreenRec
             new BoundedChannelOptions(2) { FullMode = BoundedChannelFullMode.DropOldest });
         private Thread? _previewThread;
 
+        // --- Аннотация ---
+        private bool _isDraggingAnnotation = false;
+        private Point _annotationDragStart;
+        private double _annotationStartX, _annotationStartY;
+
         // --- Аудио ---
         private const int AUDIO_SAMPLE_RATE = 48000;
         private const int AUDIO_CHANNELS = 2;
@@ -160,6 +167,8 @@ namespace ScreenRec
             _previewThread.Start();
 
             await StartPreview();
+
+            UpdateAnnotation();
         }
 
         private void TimerTick_Tick(object? sender, EventArgs e)
@@ -294,7 +303,88 @@ namespace ScreenRec
 
             _settings = settingsWindow.WorkingCopy;
 
+            UpdateAnnotation();
+
             StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
+        }
+
+        private void ResetAnnotationBtn_Click(object sender, RoutedEventArgs e)
+        {
+            double canvasWidth = AnnotationCanvas.ActualWidth;
+            double canvasHeight = AnnotationCanvas.ActualHeight;
+            if (canvasWidth > 0 && canvasHeight > 0)
+            {
+                _settings.AnnotationX = Math.Max(20, Math.Min(100, canvasWidth - 200));
+                _settings.AnnotationY = Math.Max(20, Math.Min(100, canvasHeight - 80));
+            }
+            else
+            {
+                _settings.AnnotationX = 100;
+                _settings.AnnotationY = 100;
+            }
+            UpdateAnnotation();
+            StatusText.Text = "Аннотация возвращена";
+        }
+        private void UpdateAnnotation()
+        {
+            if (string.IsNullOrEmpty(_settings.AnnotationText))
+            {
+                AnnotationTextBlock.Visibility = Visibility.Collapsed;
+                ResetAnnotationBtn.Visibility = Visibility.Collapsed;
+                return;
+            }
+            AnnotationTextBlock.Visibility = Visibility.Visible;
+            ResetAnnotationBtn.Visibility = Visibility.Visible;
+            AnnotationTextBlock.Text = _settings.AnnotationText;
+            AnnotationTextBlock.FontSize = _settings.AnnotationFontSize;
+            try
+            {
+                var color = (System.Windows.Media.Color)ColorConverter.ConvertFromString(_settings.AnnotationColor);
+                AnnotationTextBlock.Foreground = new SolidColorBrush(color);
+            }
+            catch
+            {
+                AnnotationTextBlock.Foreground = Brushes.Red;
+            }
+
+            Canvas.SetLeft(AnnotationTextBlock, _settings.AnnotationX);
+            Canvas.SetTop(AnnotationTextBlock, _settings.AnnotationY);
+        }
+        private void AnnotationTextBlock_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            _isDraggingAnnotation = true;
+            _annotationDragStart = e.GetPosition(AnnotationCanvas);
+            _annotationStartX = Canvas.GetLeft(AnnotationTextBlock);
+            _annotationStartY = Canvas.GetTop(AnnotationTextBlock);
+            AnnotationTextBlock.CaptureMouse();
+            e.Handled = true;
+        }
+        private void AnnotationTextBlock_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_isDraggingAnnotation) return;
+
+            var current = e.GetPosition(AnnotationCanvas);
+            double dx = current.X - _annotationDragStart.X;
+            double dy = current.Y - _annotationDragStart.Y;
+
+            Canvas.SetLeft(AnnotationTextBlock, _annotationStartX + dx);
+            Canvas.SetTop(AnnotationTextBlock, _annotationStartY + dy);
+        }
+        private void AnnotationTextBlock_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_isDraggingAnnotation) return;
+            _isDraggingAnnotation = false;
+            AnnotationTextBlock.ReleaseMouseCapture();
+
+            _settings.AnnotationX = Canvas.GetLeft(AnnotationTextBlock);
+            _settings.AnnotationY = Canvas.GetTop(AnnotationTextBlock);
+
+            System.Diagnostics.Debug.WriteLine($"Annotation position: {_settings.AnnotationX}, {_settings.AnnotationY}");
+        }
+
+        private void PreviewContainer_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            // пока не используется
         }
 
         // --- Управление записью ---
@@ -694,7 +784,6 @@ namespace ScreenRec
                         continue;
                     }
 
-                    // --- ПАУЗА: не пишем аудио ---
                     if (_isPaused && !_isFinalizingAudio)
                     {
                         Thread.Sleep(20);
@@ -932,7 +1021,6 @@ namespace ScreenRec
                     frame.ContentSize.Height);
             }
 
-            // --- Предпросмотр (работает всегда, даже на паузе) ---
             int previewInterval = _isRecording ? 2 : 3;
             if (_frameCount % previewInterval == 0)
             {
@@ -950,7 +1038,6 @@ namespace ScreenRec
                 }
             }
 
-            // --- Запись видео с дублированием ---
             if (_isRecording && !_isPaused && _sinkWriter != null)
             {
                 try

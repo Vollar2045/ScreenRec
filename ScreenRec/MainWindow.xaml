@@ -1,7 +1,8 @@
 ﻿<Window x:Class="ScreenRec.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ScreenRec" Height="600" Width="900"
+        Title="ScreenRec" Height="700" Width="1000"
+        MinWidth="1100" MinHeight="700"
         WindowStartupLocation="CenterScreen">
     <Grid>
         <Grid.RowDefinitions>
@@ -11,22 +12,44 @@
 
         <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="10">
             <Button x:Name="RecordBtn" Content="Начать запись"
-            Width="150" Height="32" Click="RecordBtn_Click"/>
+                    Width="150" Height="32" Click="RecordBtn_Click"/>
             <Button x:Name="PauseBtn" Content="Пауза"
-            Width="100" Height="32" Margin="10,0,0,0"
-            Click="PauseBtn_Click" IsEnabled="False"/>
+                    Width="100" Height="32" Margin="10,0,0,0"
+                    Click="PauseBtn_Click" IsEnabled="False"/>
             <Button x:Name="SettingsBtn" Content="Настройки"
-            Width="120" Height="32" Margin="10,0,0,0"
-            Click="SettingsBtn_Click"/>
+                    Width="120" Height="32" Margin="10,0,0,0"
+                    Click="SettingsBtn_Click"/>
+            <Button x:Name="ResetAnnotationBtn" Content="Вернуть аннотацию"
+                    Width="150" Height="32" Margin="10,0,0,0"
+                    Click="ResetAnnotationBtn_Click"/>
             <TextBlock x:Name="StatusText" Margin="20,0,0,0"
-               VerticalAlignment="Center" FontSize="14"
-               Text="Готов к работе"/>
+                       VerticalAlignment="Center" FontSize="14"
+                       Text="Готов к работе"/>
             <TextBlock x:Name="TimerText" Margin="20,0,0,0"
-               VerticalAlignment="Center" FontSize="14" FontWeight="Bold"
-               Foreground="Red" Text=""/>
+                       VerticalAlignment="Center" FontSize="14" FontWeight="Bold"
+                       Foreground="Red" Text=""/>
         </StackPanel>
-        <Border Grid.Row="1" Background="Black" Margin="10">
-            <Image x:Name="PreviewImage" Stretch="Uniform"/>
+
+        <Border Grid.Row="1" Background="Black" Margin="10"
+                SizeChanged="PreviewContainer_SizeChanged">
+            <Grid>
+                <Image x:Name="PreviewImage" Stretch="Uniform"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+
+                <Canvas x:Name="AnnotationCanvas"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsHitTestVisible="True">
+                    <TextBlock x:Name="AnnotationTextBlock"
+                               Text=""
+                               FontWeight="Bold"
+                               Foreground="Red"
+                               Cursor="SizeAll"
+                               MouseLeftButtonDown="AnnotationTextBlock_MouseLeftButtonDown"
+                               MouseMove="AnnotationTextBlock_MouseMove"
+                               MouseLeftButtonUp="AnnotationTextBlock_MouseLeftButtonUp"
+                               Visibility="Collapsed"/>
+                </Canvas>
+            </Grid>
         </Border>
     </Grid>
 </Window>

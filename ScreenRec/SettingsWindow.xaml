@@ -1,7 +1,7 @@
 ﻿<Window x:Class="ScreenRec.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Настройки" Height="400" Width="500"
+        Title="Настройки" Height="520" Width="550"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize">
     <Grid>
@@ -11,52 +11,70 @@
         </Grid.RowDefinitions>
 
         <TabControl Grid.Row="0" Margin="10">
+            <!-- Аудио -->
             <TabItem Header="Аудио">
                 <StackPanel Margin="15">
                     <TextBlock Text="Источник звука:" FontWeight="Bold" Margin="0,0,0,10"/>
 
-                    <RadioButton x:Name="AudioNone" GroupName="Audio"
-                                 Content="Без звука" Margin="0,5"/>
-                    <RadioButton x:Name="AudioMic" GroupName="Audio"
-                                 Content="Только микрофон" Margin="0,5"/>
-                    <RadioButton x:Name="AudioSystem" GroupName="Audio"
-                                 Content="Только системный звук" Margin="0,5"/>
-                    <RadioButton x:Name="AudioBoth" GroupName="Audio"
-                                 Content="Микрофон + системный звук" Margin="0,5"/>
+                    <RadioButton x:Name="AudioNone" GroupName="Audio" Content="Без звука" Margin="0,5"/>
+                    <RadioButton x:Name="AudioMic" GroupName="Audio" Content="Только микрофон" Margin="0,5"/>
+                    <RadioButton x:Name="AudioSystem" GroupName="Audio" Content="Только системный звук" Margin="0,5"/>
+                    <RadioButton x:Name="AudioBoth" GroupName="Audio" Content="Микрофон + системный звук" Margin="0,5"/>
                 </StackPanel>
             </TabItem>
 
+            <!-- Видео -->
             <TabItem Header="Видео">
-                <StackPanel Margin="15">
-                    <TextBlock Text="Источник захвата:" FontWeight="Bold" Margin="0,0,0,10"/>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="15">
+                        <TextBlock Text="Источник захвата:" FontWeight="Bold" Margin="0,0,0,10"/>
 
-                    <RadioButton x:Name="VideoFullScreen" GroupName="Video"
-                     Content="Весь экран" Margin="0,5"
-                     Checked="VideoFullScreen_Checked"/>
-                    <RadioButton x:Name="VideoRegion" GroupName="Video"
-                     Content="Область экрана" Margin="0,5"
-                     Checked="VideoRegion_Checked"/>
+                        <RadioButton x:Name="VideoFullScreen" GroupName="Video"
+                                     Content="Весь экран" Margin="0,5"
+                                     Checked="VideoFullScreen_Checked"/>
+                        <RadioButton x:Name="VideoRegion" GroupName="Video"
+                                     Content="Область экрана" Margin="0,5"
+                                     Checked="VideoRegion_Checked"/>
 
-                    <StackPanel Orientation="Horizontal" Margin="20,10,0,0">
-                        <Button x:Name="SelectRegionBtn" Content="Выбрать область"
-                    Width="150" Height="30"
-                    Click="SelectRegionBtn_Click"
-                    IsEnabled="False"/>
-                        <TextBlock x:Name="RegionInfoText" Margin="15,0,0,0"
-                       VerticalAlignment="Center" FontStyle="Italic"
-                       Foreground="Gray"
-                       Text="Область не выбрана"/>
+                        <StackPanel Orientation="Horizontal" Margin="20,10,0,0">
+                            <Button x:Name="SelectRegionBtn" Content="Выбрать область"
+                                    Width="150" Height="30"
+                                    Click="SelectRegionBtn_Click"
+                                    IsEnabled="False"/>
+                            <TextBlock x:Name="RegionInfoText" Margin="15,0,0,0"
+                                       VerticalAlignment="Center" FontStyle="Italic"
+                                       Foreground="Gray"
+                                       Text="Область не выбрана"/>
+                        </StackPanel>
+
+                        <TextBlock Text="Частота кадров (FPS):" FontWeight="Bold" Margin="0,20,0,10"/>
+                        <ComboBox x:Name="FpsCombo" Width="200" SelectedIndex="0">
+                            <ComboBoxItem Content="30 FPS"/>
+                            <ComboBoxItem Content="60 FPS"/>
+                        </ComboBox>
+
+                        <CheckBox x:Name="CursorCheckBox" Content="Отображать курсор мыши"
+                                  Margin="0,20,0,0" FontWeight="Bold"/>
+
+                        <TextBlock Text="Аннотация (текст на видео):" FontWeight="Bold" Margin="0,20,0,10"/>
+
+                        <TextBox x:Name="AnnotationTextBox" Width="400" Height="30"
+                                 HorizontalAlignment="Left" Margin="0,0,0,5"/>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
+                            <TextBlock Text="Размер шрифта:" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                            <TextBox x:Name="AnnotationFontSizeBox" Width="60" Height="25"/>
+                            <TextBlock Text="Цвет:" VerticalAlignment="Center" Margin="20,0,10,0"/>
+                            <Button x:Name="ColorBtn" Content="Выбрать цвет"
+                                    Width="120" Height="25"
+                                    Background="Red" Foreground="White"
+                                    Click="ColorBtn_Click"/>
+                        </StackPanel>
                     </StackPanel>
-                    <TextBlock Text="Частота кадров (FPS):" FontWeight="Bold" Margin="0,20,0,10"/>
-                    <ComboBox x:Name="FpsCombo" Width="200" SelectedIndex="0">
-                        <ComboBoxItem Content="30 FPS"/>
-                        <ComboBoxItem Content="60 FPS"/>
-                    </ComboBox>
-                    <CheckBox x:Name="CursorCheckBox" Content="Отображать курсор мыши"
-                    Margin="0,20,0,0" FontWeight="Bold"/>
-                </StackPanel>
+                </ScrollViewer>
             </TabItem>
 
+            <!-- Формат -->
             <TabItem Header="Формат">
                 <StackPanel Margin="15">
                     <TextBlock Text="Формат файла:" FontWeight="Bold" Margin="0,0,0,10"/>
