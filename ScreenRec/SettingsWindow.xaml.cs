@@ -54,6 +54,7 @@ namespace ScreenRec
                 VideoFullScreen.IsChecked = true;
                 RegionInfoText.Text = "Область не выбрана";
             }
+            FpsCombo.SelectedIndex = _workingCopy.Fps == 60 ? 1 : 0;
         }
 
         private void SaveUIToSettings()
@@ -93,6 +94,7 @@ namespace ScreenRec
                 _workingCopy.RegionWidth = 0;
                 _workingCopy.RegionHeight = 0;
             }
+            _workingCopy.Fps = FpsCombo.SelectedIndex == 1 ? 60 : 30;
         }
         // --- Обработчики вкладки "Видео" ---
 
