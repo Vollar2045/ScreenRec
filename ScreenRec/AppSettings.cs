@@ -28,8 +28,8 @@
         public int RegionHeight { get; set; } = 0;
         public bool CaptureCursor { get; set; } = true;
         public string AnnotationText { get; set; } = "";
-        public double AnnotationX { get; set; } = 100;
-        public double AnnotationY { get; set; } = 100;
+        public double AnnotationXPercent { get; set; } = 0.1;
+        public double AnnotationYPercent { get; set; } = 0.1;
         public int AnnotationFontSize { get; set; } = 36;
         public string AnnotationColor { get; set; } = "#FFFF0000";
         public string Format { get; set; } = "MP4";
@@ -49,8 +49,8 @@
                 RegionHeight = this.RegionHeight,
                 CaptureCursor = this.CaptureCursor,
                 AnnotationText = this.AnnotationText,
-                AnnotationX = this.AnnotationX,
-                AnnotationY = this.AnnotationY,
+                AnnotationXPercent = this.AnnotationXPercent,
+                AnnotationYPercent = this.AnnotationYPercent,
                 AnnotationFontSize = this.AnnotationFontSize,
                 AnnotationColor = this.AnnotationColor,
                 Format = this.Format,

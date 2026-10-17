@@ -331,11 +331,17 @@ namespace ScreenRec
                     AnnotationTextBlock.Foreground = Brushes.Red;
                 }
 
-                Canvas.SetLeft(AnnotationTextBlock, _settings.AnnotationX);
-                Canvas.SetTop(AnnotationTextBlock, _settings.AnnotationY);
+                // Координаты из процентов в DIP текущего Canvas
+                double canvasW = AnnotationCanvas.ActualWidth;
+                double canvasH = AnnotationCanvas.ActualHeight;
+
+                if (canvasW > 0 && canvasH > 0)
+                {
+                    Canvas.SetLeft(AnnotationTextBlock, _settings.AnnotationXPercent * canvasW);
+                    Canvas.SetTop(AnnotationTextBlock, _settings.AnnotationYPercent * canvasH);
+                }
             }
 
-            // Пересчитываем координаты в пиксели видео и передаем в Direct2D рендерер
             UpdateRendererSettings();
         }
 
@@ -343,29 +349,30 @@ namespace ScreenRec
         {
             if (_annotationRenderer == null) return;
 
+            // Принудительно обновляем layout, чтобы ActualWidth/ActualHeight
+            // были актуальными даже после Maximize
+            PreviewImage.UpdateLayout();
+            AnnotationCanvas.UpdateLayout();
+
             float videoX = 0;
             float videoY = 0;
             float scaledFontSize = _settings.AnnotationFontSize;
 
-            // 1. Получаем реальные размеры картинки предпросмотра внутри окна
             if (PreviewImage.ActualWidth > 0 && PreviewImage.ActualHeight > 0)
             {
-                // 2. Вычисляем коэффициент масштабирования (сколько пикселей видео в 1 DIP окна)
-                double scaleX = _videoWidth / PreviewImage.ActualWidth;
-                double scaleY = _videoHeight / PreviewImage.ActualHeight;
+                double scaleX = _videoWidth > 0 ? (_videoWidth / PreviewImage.ActualWidth) : 1.0;
+                double scaleY = _videoHeight > 0 ? (_videoHeight / PreviewImage.ActualHeight) : 1.0;
 
-                // 3. Пересчитываем координаты текста из DIP в пиксели видео
-                videoX = (float)(_settings.AnnotationX * scaleX);
-                videoY = (float)(_settings.AnnotationY * scaleY);
+                // Пересчитываем проценты в пиксели видео
+                videoX = (float)(_settings.AnnotationXPercent * _videoWidth);
+                videoY = (float)(_settings.AnnotationYPercent * _videoHeight);
 
-                // 4. Масштабируем размер шрифта
                 scaledFontSize = (float)(_settings.AnnotationFontSize * scaleX);
             }
             else
             {
-                // Если предпросмотр еще не прогрузился
-                videoX = (float)_settings.AnnotationX;
-                videoY = (float)_settings.AnnotationY;
+                videoX = 0;
+                videoY = 0;
             }
 
             _annotationRenderer.UpdateSettings(
@@ -378,8 +385,8 @@ namespace ScreenRec
         }
         private void ResetAnnotationBtn_Click(object sender, RoutedEventArgs e)
         {
-            _settings.AnnotationX = 100;
-            _settings.AnnotationY = 100;
+            _settings.AnnotationXPercent = 0.1;
+            _settings.AnnotationYPercent = 0.1;
             UpdateAnnotation();
             StatusText.Text = "Аннотация возвращена";
         }
@@ -412,18 +419,36 @@ namespace ScreenRec
             _isDraggingAnnotation = false;
             AnnotationTextBlock.ReleaseMouseCapture();
 
-            _settings.AnnotationX = Canvas.GetLeft(AnnotationTextBlock);
-            _settings.AnnotationY = Canvas.GetTop(AnnotationTextBlock);
+            double canvasW = AnnotationCanvas.ActualWidth;
+            double canvasH = AnnotationCanvas.ActualHeight;
 
-            UpdateRendererSettings(); // Обновляем позицию в рендерере
-        }
+            if (canvasW > 0 && canvasH > 0)
+            {
+                // Сохраняем в процентах
+                _settings.AnnotationXPercent = Canvas.GetLeft(AnnotationTextBlock) / canvasW;
+                _settings.AnnotationYPercent = Canvas.GetTop(AnnotationTextBlock) / canvasH;
 
-        private void PreviewContainer_SizeChanged(object sender, SizeChangedEventArgs e)
-        {
+                // Ограничиваем от 0 до 1
+                _settings.AnnotationXPercent = Math.Max(0, Math.Min(1, _settings.AnnotationXPercent));
+                _settings.AnnotationYPercent = Math.Max(0, Math.Min(1, _settings.AnnotationYPercent));
+            }
+
             UpdateRendererSettings();
         }
-
-        // --- Управление записью ---
+        private void PreviewContainer_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                UpdateAnnotation();
+            }));
+        }
+        private void Window_StateChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                UpdateAnnotation();
+            }));
+        }
 
         private void RecordBtn_Click(object sender, RoutedEventArgs e)
         {
