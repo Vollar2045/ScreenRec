@@ -9,7 +9,6 @@ namespace ScreenRec
     {
         private Point _startPoint;
         private bool _isSelecting = false;
-
         public int ResultX { get; private set; }
         public int ResultY { get; private set; }
         public int ResultWidth { get; private set; }
@@ -19,13 +18,10 @@ namespace ScreenRec
         public RegionSelectorWindow()
         {
             InitializeComponent();
-
-            // Растягиваем окно на весь виртуальный экран (все мониторы)
             Left = SystemParameters.VirtualScreenLeft;
             Top = SystemParameters.VirtualScreenTop;
             Width = SystemParameters.VirtualScreenWidth;
             Height = SystemParameters.VirtualScreenHeight;
-
             MouseLeftButtonDown += OnMouseDown;
             MouseMove += OnMouseMove;
             MouseLeftButtonUp += OnMouseUp;
@@ -36,7 +32,6 @@ namespace ScreenRec
         {
             _startPoint = e.GetPosition(this);
             _isSelecting = true;
-
             Canvas.SetLeft(SelectionRect, _startPoint.X);
             Canvas.SetTop(SelectionRect, _startPoint.Y);
             SelectionRect.Width = 0;
@@ -48,19 +43,15 @@ namespace ScreenRec
         private void OnMouseMove(object sender, MouseEventArgs e)
         {
             if (!_isSelecting) return;
-
             var current = e.GetPosition(this);
-
             double x = Math.Min(_startPoint.X, current.X);
             double y = Math.Min(_startPoint.Y, current.Y);
             double w = Math.Abs(current.X - _startPoint.X);
             double h = Math.Abs(current.Y - _startPoint.Y);
-
             Canvas.SetLeft(SelectionRect, x);
             Canvas.SetTop(SelectionRect, y);
             SelectionRect.Width = w;
             SelectionRect.Height = h;
-
             Canvas.SetLeft(SizeText, x + 5);
             Canvas.SetTop(SizeText, y - 25);
             SizeText.Text = $"{(int)w} × {(int)h}";
@@ -70,27 +61,21 @@ namespace ScreenRec
         {
             if (!_isSelecting) return;
             _isSelecting = false;
-
             var end = e.GetPosition(this);
-
             double x = Math.Min(_startPoint.X, end.X);
             double y = Math.Min(_startPoint.Y, end.Y);
             double w = Math.Abs(end.X - _startPoint.X);
             double h = Math.Abs(end.Y - _startPoint.Y);
-
             if (w < 32 || h < 32)
             {
-                // Слишком маленькая область — просто закрываем без подтверждения
                 Confirmed = false;
                 CloseSafely();
                 return;
             }
-
             ResultX = (int)x;
             ResultY = (int)y;
             ResultWidth = ((int)w) & ~1;
             ResultHeight = ((int)h) & ~1;
-
             Confirmed = true;
             CloseSafely();
         }
@@ -103,22 +88,14 @@ namespace ScreenRec
                 CloseSafely();
             }
         }
-
-        /// <summary>
-        /// Закрывает окно, пытаясь установить DialogResult только если оно
-        /// было открыто как диалоговое. Иначе просто Close().
-        /// </summary>
         private void CloseSafely()
         {
             try
             {
-                // Если окно открыто как диалог — DialogResult установится.
-                // Если нет — бросит исключение, которое мы просто проглотим.
                 DialogResult = Confirmed;
             }
             catch (InvalidOperationException)
             {
-                // Окно открыто через Show(), а не ShowDialog() — ничего страшного
             }
             finally
             {

@@ -17,11 +17,9 @@ namespace ScreenRec
         private readonly ID3D11DeviceContext _context;
         private readonly ID2D1Device _d2dDevice;
         private readonly ID2D1DeviceContext _d2dContext;
-
         private ID2D1SolidColorBrush? _brush;
         private IDWriteTextFormat? _textFormat;
         private ID2D1Bitmap1? _targetBitmap;
-
         private string _text = "";
         private float _x, _y;
         private float _fontSize = 36;
@@ -31,10 +29,8 @@ namespace ScreenRec
         {
             _d3dDevice = device;
             _context = device.ImmediateContext;
-
             _d2dFactory = D2D1.D2D1.D2D1CreateFactory<ID2D1Factory1>();
             _dwriteFactory = DWrite.DWriteCreateFactory<IDWriteFactory>();
-
             using var dxgiDevice = device.QueryInterface<IDXGIDevice>();
             _d2dDevice = _d2dFactory.CreateDevice(dxgiDevice);
             _d2dContext = _d2dDevice.CreateDeviceContext();
@@ -46,7 +42,6 @@ namespace ScreenRec
             _x = x;
             _y = y;
             _fontSize = fontSize;
-
             try
             {
                 if (colorHex.Length == 9 && colorHex[0] == '#')
@@ -59,13 +54,9 @@ namespace ScreenRec
                 }
             }
             catch { }
-
             _brush?.Dispose();
             _brush = _d2dContext.CreateSolidColorBrush(_color);
-
-            // Защита от нулевого или отрицательного размера
-            if (_fontSize <= 0) _fontSize = 36; // или любое значение по умолчанию
-
+            if (_fontSize <= 0) _fontSize = 36;
             _textFormat?.Dispose();
             _textFormat = _dwriteFactory.CreateTextFormat(
                 "Segoe UI",
@@ -74,7 +65,7 @@ namespace ScreenRec
                 Vortice.DirectWrite.FontStyle.Normal,
                 Vortice.DirectWrite.FontStretch.Normal,
                 _fontSize,
-                "ru-RU" // или "en-US"
+                "ru-RU"
             );
         }
 
@@ -82,9 +73,7 @@ namespace ScreenRec
         {
             if (string.IsNullOrEmpty(_text) || _brush == null || _textFormat == null)
                 return;
-
             using var dxgiSurface = targetTexture.QueryInterface<IDXGISurface>();
-
             var props = new BitmapProperties1
             {
                 PixelFormat = new PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
@@ -92,22 +81,15 @@ namespace ScreenRec
                 DpiY = 96,
                 BitmapOptions = BitmapOptions.Target
             };
-
             _targetBitmap?.Dispose();
             _targetBitmap = _d2dContext.CreateBitmapFromDxgiSurface(dxgiSurface, props);
-
             _d2dContext.Target = _targetBitmap;
-
-            _d2dContext.BeginDraw();          
-
-            // Рисуем текст
+            _d2dContext.BeginDraw();
             var rect = new Rect(_x, _y, targetTexture.Description.Width, targetTexture.Description.Height);
             _d2dContext.DrawText(_text, _textFormat, rect, _brush);
-
             _d2dContext.EndDraw();
             _context.Flush();
         }
-
         public void Dispose()
         {
             _brush?.Dispose();

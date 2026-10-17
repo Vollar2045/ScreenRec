@@ -154,7 +154,7 @@ namespace ScreenRec
             if (_isRecording)
             {
                 var elapsed = _recordingClock.Elapsed;
-                TimerText.Text = $"● {elapsed:mm\\:ss}";
+                TimerText.Text = $" {elapsed:mm\\:ss}";
             }
             else
             {
@@ -392,18 +392,17 @@ namespace ScreenRec
             {
                 _isPaused = true;
                 _recordingClock.Stop();
-                PauseBtn.Content = "Продолжить";
+                PauseText.Text = "Продолжить";
                 StatusText.Text = "Пауза";
             }
             else
             {
                 _isPaused = false;
                 _recordingClock.Start();
-                PauseBtn.Content = "Пауза";
-                StatusText.Text = "● Идёт запись";
+                PauseText.Text = "Пауза";
+                StatusText.Text = "Идёт запись";
             }
         }
-
         private void StartRecording()
         {
             if (_stagingHelper == null)
@@ -413,7 +412,9 @@ namespace ScreenRec
             }
             try
             {
-                string videoFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ScreenRec");
+                string videoFolder = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
+                    "ScreenRec");
                 Directory.CreateDirectory(videoFolder);
                 string extension = _settings.Format switch
                 {
@@ -462,7 +463,8 @@ namespace ScreenRec
                 bool needAudio = _settings.AudioMode != AudioMode.None;
                 if (needAudio)
                 {
-                    using (var audioTypeOut = MediaFactory.MFCreateMediaType())                    {
+                    using (var audioTypeOut = MediaFactory.MFCreateMediaType())
+                    {
                         audioTypeOut.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
                         audioTypeOut.Set(MediaTypeAttributeKeys.Subtype, new Guid("00001610-0000-0010-8000-00AA00389B71"));
                         audioTypeOut.Set(MediaTypeAttributeKeys.AudioNumChannels, AUDIO_CHANNELS);
@@ -515,10 +517,13 @@ namespace ScreenRec
                 _videoPumpRunning = true;
                 _videoWriterThread = new Thread(VideoWriterLoop) { IsBackground = true, Name = "VideoWriter" };
                 _videoWriterThread.Start();
-                RecordBtn.Content = "Остановить запись";
+                RecordIcon.Text = "\uE71A";
+                RecordText.Text = "Остановить";
+                RecordBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#3A3A3A"));
                 PauseBtn.IsEnabled = true;
-                PauseBtn.Content = "Пауза";
-                StatusText.Text = $"● Запись в {fileName} ({_videoWidth}x{_videoHeight}, {fps} FPS)";
+                PauseText.Text = "Пауза";
+                RecordIndicator.Visibility = Visibility.Visible;
+                StatusText.Text = $"Запись в {fileName} ({_videoWidth}x{_videoHeight}, {fps} FPS)";
                 _timerTick?.Start();
                 if (_session != null)
                 {
@@ -533,11 +538,9 @@ namespace ScreenRec
                 CleanupVideo();
                 CleanupSinkWriter();
                 _isRecording = false;
-                RecordIndicator.Visibility = Visibility.Visible;
                 _timerTick?.Stop();
             }
         }
-
         private void VideoWriterLoop()
         {
             while (_videoPumpRunning || _isFinalizingVideo)
@@ -770,29 +773,46 @@ namespace ScreenRec
         private void StopRecording()
         {
             if (!_isRecording) return;
-            RecordIndicator.Visibility = Visibility.Collapsed;
             _isRecording = false;
             _isPaused = false;
-            RecordBtn.Content = "Начать запись";
+            RecordIcon.Text = "\uE7C8";
+            RecordText.Text = "Начать запись";
+            RecordBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D32F2F"));
             PauseBtn.IsEnabled = false;
-            PauseBtn.Content = "Пауза";
+            PauseText.Text = "Пауза";
+            RecordIndicator.Visibility = Visibility.Collapsed;
             StatusText.Text = "Предпросмотр активен";
             _timerTick?.Stop();
             TimerText.Text = "";
-            if (_session != null) { try { _session.IsBorderRequired = false; } catch { } }
+            if (_session != null)
+            {
+                try { _session.IsBorderRequired = false; } catch { }
+            }
+
             if (_micCapture != null) { try { _micCapture.StopRecording(); } catch { } }
             if (_systemCapture != null) { try { _systemCapture.StopRecording(); } catch { } }
             _isFinalizingAudio = true;
-            if (_audioWriterThread != null) { try { _audioWriterThread.Join(3000); } catch { } _audioWriterThread = null; }
+            if (_audioWriterThread != null)
+            {
+                try { _audioWriterThread.Join(3000); } catch { }
+                _audioWriterThread = null;
+            }
             _isFinalizingAudio = false;
             CleanupVideo();
             try
             {
-                for (int i = 0; i < 30; i++) WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
+                for (int i = 0; i < 30; i++)
+                {
+                    WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
+                }
                 Thread.Sleep(200);
             }
-            catch { }
-            try { _sinkWriter?.Finalize(); } catch { }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Ошибка дописи тишины: {ex.Message}");
+            }
+            try { _sinkWriter?.Finalize(); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Ошибка финализации: {ex.Message}"); }
             CleanupAudio();
             CleanupSinkWriter();
             StatusText.Text = $"Файл сохранён: {_outputFilePath}";

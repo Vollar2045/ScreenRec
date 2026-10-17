@@ -20,7 +20,6 @@
         public AudioMode AudioMode { get; set; } = AudioMode.Both;
         public int Fps { get; set; } = 30;
         public VideoSource VideoSource { get; set; } = VideoSource.PrimaryMonitor;
-
         public bool UseRegion { get; set; } = false;
         public int RegionX { get; set; } = 0;
         public int RegionY { get; set; } = 0;
