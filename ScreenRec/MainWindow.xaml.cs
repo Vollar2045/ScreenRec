@@ -12,6 +12,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
+using Vortice.Mathematics;
 using Vortice.MediaFoundation;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
@@ -89,7 +90,7 @@ namespace ScreenRec
         private int _encodedWidth;
         private int _encodedHeight;
 
-        // --- Секундомер записи ---
+        // --- Секундомер ---
         private System.Diagnostics.Stopwatch _recordingClock = new();
         private long _lastVideoSampleTime = 0;
         private System.Windows.Threading.DispatcherTimer? _timerTick;
@@ -101,7 +102,7 @@ namespace ScreenRec
 
         private readonly byte[] _silenceChunk = new byte[1920];
         private long _lastAudioSampleTime = 0;
-        private long _audioExpectedRealtime = 0; // ожидаемое реальное время аудио-расписания
+        private long _audioExpectedRealtime = 0;
 
         private WasapiCapture? _micCapture;
         private WasapiLoopbackCapture? _systemCapture;
@@ -219,7 +220,6 @@ namespace ScreenRec
 
             _session = _framePool.CreateCaptureSession(_captureItem);
 
-            // Снимаем троттлинг WGC на Windows 11 24H2+
             try
             {
                 var sessionPtr = Marshal.GetIUnknownForObject(_session);
@@ -230,12 +230,8 @@ namespace ScreenRec
                 {
                     var session6 = (IGraphicsCaptureSession6)Marshal.GetObjectForIUnknown(session6Ptr);
                     session6.put_MinUpdateInterval(TimeSpan.Zero);
-                    System.Diagnostics.Debug.WriteLine("MinUpdateInterval установлен в 0 (троттлинг WGC снят).");
+                    System.Diagnostics.Debug.WriteLine("MinUpdateInterval установлен в 0.");
                     Marshal.Release(session6Ptr);
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine("IGraphicsCaptureSession6 не поддерживается.");
                 }
 
                 Marshal.Release(sessionPtr);
@@ -255,12 +251,15 @@ namespace ScreenRec
         private void SettingsBtn_Click(object sender, RoutedEventArgs e)
         {
             var settingsWindow = new SettingsWindow(_settings) { Owner = this };
+            settingsWindow.ShowDialog();
 
-            if (settingsWindow.ShowDialog() == true)
-            {
-                _settings = settingsWindow.Result;
-                StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
-            }
+            // Забираем _workingCopy напрямую — там все сохранённые изменения
+            _settings = settingsWindow.WorkingCopy;
+
+            StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
+
+            System.Diagnostics.Debug.WriteLine($"ПОСЛЕ НАСТРОЕК: UseRegion={_settings.UseRegion}, " +
+                $"Region=({_settings.RegionX},{_settings.RegionY},{_settings.RegionWidth}x{_settings.RegionHeight})");
         }
 
         // --- Управление записью ---
@@ -280,7 +279,10 @@ namespace ScreenRec
                 MessageBox.Show("Предпросмотр ещё не готов.");
                 return;
             }
-
+            System.Diagnostics.Debug.WriteLine($"=== НАСТРОЙКИ ===");
+            System.Diagnostics.Debug.WriteLine($"UseRegion = {_settings.UseRegion}");
+            System.Diagnostics.Debug.WriteLine($"Region: X={_settings.RegionX}, Y={_settings.RegionY}, W={_settings.RegionWidth}, H={_settings.RegionHeight}");
+            System.Diagnostics.Debug.WriteLine($"Format = {_settings.Format}");
             try
             {
                 string videoFolder = Path.Combine(
@@ -298,11 +300,21 @@ namespace ScreenRec
                 string fileName = $"recording_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}{extension}";
                 _outputFilePath = Path.Combine(videoFolder, fileName);
 
-                _videoWidth = _stagingHelper.Width;
-                _videoHeight = _stagingHelper.Height;
+                // --- Размеры: область или весь экран ---
+                if (_settings.UseRegion && _settings.RegionWidth > 0 && _settings.RegionHeight > 0)
+                {
+                    _videoWidth = _settings.RegionWidth;
+                    _videoHeight = _settings.RegionHeight;
+                }
+                else
+                {
+                    _videoWidth = _stagingHelper.Width;
+                    _videoHeight = _stagingHelper.Height;
+                }
+
                 _encodedWidth = Math.Min(_videoWidth, 1920) & ~1;
                 _encodedHeight = Math.Min(_videoHeight, 1080) & ~1;
-
+                System.Diagnostics.Debug.WriteLine($"VIDEO SIZE: {_videoWidth}×{_videoHeight} -> {_encodedWidth}×{_encodedHeight}");
                 using (var attributes = MediaFactory.MFCreateAttributes(1))
                 {
                     attributes.Set(MediaFoundationAttributes.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
@@ -329,7 +341,7 @@ namespace ScreenRec
                     _streamIndex = _sinkWriter.AddStream(mediaTypeOut);
                 }
 
-                // A.2: Аудио-поток (AAC)
+                // A.2: Аудио-поток
                 bool needAudio = _settings.AudioMode != AudioMode.None;
 
                 if (needAudio)
@@ -362,7 +374,7 @@ namespace ScreenRec
                     _sinkWriter.SetInputMediaType(_streamIndex, mediaTypeIn, null);
                 }
 
-                // B.2: Аудио входной тип — PCM 16-bit
+                // B.2: Аудио входной тип
                 if (needAudio)
                 {
                     using (var audioTypeIn = MediaFactory.MFCreateMediaType())
@@ -401,7 +413,7 @@ namespace ScreenRec
                 _videoWriterThread.Start();
 
                 RecordBtn.Content = "Остановить запись";
-                StatusText.Text = $"● Запись в {fileName}";
+                StatusText.Text = $"● Запись в {fileName} ({_videoWidth}x{_videoHeight})";
 
                 _timerTick?.Start();
 
@@ -414,7 +426,6 @@ namespace ScreenRec
             {
                 MessageBox.Show(
                     $"Ошибка инициализации записи: {ex.Message}\n\n" +
-                    $"Разрешение: {_videoWidth}x{_videoHeight} -> {_encodedWidth}x{_encodedHeight}\n\n" +
                     $"{ex.StackTrace}");
 
                 CleanupAudio();
@@ -591,7 +602,7 @@ namespace ScreenRec
                         continue;
                     }
 
-                    // --- ФИНАЛИЗАЦИЯ: без Sleep, гоним всё из очереди ---
+                    // --- Финализация ---
                     if (_isFinalizing)
                     {
                         bool wrote = false;
@@ -618,7 +629,7 @@ namespace ScreenRec
                         continue;
                     }
 
-                    // --- ОБЫЧНЫЙ РЕЖИМ ---
+                    // --- Обычный режим ---
                     if (useMic && useSystem)
                     {
                         byte[] micChunk = _audioQueueMic.TryTake(out var m) ? m : _silenceChunk;
@@ -668,11 +679,6 @@ namespace ScreenRec
             }
         }
 
-        /// <summary>
-        /// Точный сон, привязанный к расписанию: спим столько, чтобы следующая
-        /// итерация началась ровно через длительность записанного чанка аудио.
-        /// Если отстаём — не спим, догоняем. Если опережаем — спим разницу.
-        /// </summary>
         private void PreciseAudioSleep(int bytesCount)
         {
             long chunkDuration = 10_000_000L * bytesCount / AUDIO_BYTES_PER_SECOND;
@@ -762,12 +768,9 @@ namespace ScreenRec
                 try { _session.IsBorderRequired = false; } catch { }
             }
 
-            // Останавливаем захватчики, чтобы не писали новые данные
             if (_micCapture != null) { try { _micCapture.StopRecording(); } catch { } }
             if (_systemCapture != null) { try { _systemCapture.StopRecording(); } catch { } }
 
-            // Включаем финализацию — поток-писатель доработает всё из очереди без Sleep
-            System.Diagnostics.Debug.WriteLine($"Финализация. Очереди: mic={_audioQueueMic.Count}, sys={_audioQueueSystem.Count}, video={_videoQueue.Count}");
             _isFinalizing = true;
 
             if (_audioWriterThread != null)
@@ -780,15 +783,13 @@ namespace ScreenRec
 
             CleanupVideo();
 
+            // Дописываем тишину (попытка убрать шум в конце)
             try
             {
-                // 30 чанков × 10 мс = 300 мс тишины
                 for (int i = 0; i < 30; i++)
                 {
                     WriteAudioBytes(_silenceChunk, _silenceChunk.Length);
                 }
-
-                // Даём энкодеру время переварить фреймы
                 Thread.Sleep(200);
             }
             catch (Exception ex)
@@ -867,17 +868,35 @@ namespace ScreenRec
                         var texturePtr = access.GetInterface(typeof(ID3D11Texture2D).GUID);
                         var sourceTexture = new ID3D11Texture2D(texturePtr);
 
-                        var desc = sourceTexture.Description;
-                        desc.Usage = ResourceUsage.Default;
-                        desc.BindFlags = BindFlags.ShaderResource;
-                        desc.CPUAccessFlags = CpuAccessFlags.None;
-                        desc.MiscFlags = ResourceOptionFlags.None;
+                        ID3D11Texture2D frameTexture;
 
-                        var copyTexture = _nativeDevice!.CreateTexture2D(desc);
-                        _nativeDevice.ImmediateContext.CopyResource(copyTexture, sourceTexture);
+                        if (_settings.UseRegion && _settings.RegionWidth > 0 && _settings.RegionHeight > 0)
+                        {
+                            // Вырезаем область
+                            frameTexture = StagingTextureHelper.CreateRegionTexture(
+                                _nativeDevice!,
+                                sourceTexture,
+                                _settings.RegionX,
+                                _settings.RegionY,
+                                _videoWidth,
+                                _videoHeight);
+                        }
+                        else
+                        {
+                            // Весь экран
+                            var desc = sourceTexture.Description;
+                            desc.Usage = ResourceUsage.Default;
+                            desc.BindFlags = BindFlags.ShaderResource;
+                            desc.CPUAccessFlags = CpuAccessFlags.None;
+                            desc.MiscFlags = ResourceOptionFlags.None;
+
+                            frameTexture = _nativeDevice!.CreateTexture2D(desc);
+                            _nativeDevice.ImmediateContext.CopyResource(frameTexture, sourceTexture);
+                        }
+
                         sourceTexture.Dispose();
 
-                        var frameToQueue = new VideoFrame(copyTexture, _lastVideoSampleTime + _frameDuration, _frameDuration);
+                        var frameToQueue = new VideoFrame(frameTexture, _lastVideoSampleTime + _frameDuration, _frameDuration);
 
                         if (!_videoQueue.TryAdd(frameToQueue))
                         {
@@ -1037,6 +1056,39 @@ namespace ScreenRec
             {
                 return null;
             }
+        }
+
+        public static ID3D11Texture2D CreateRegionTexture(
+            ID3D11Device device,
+            ID3D11Texture2D source,
+            int srcX, int srcY, int srcWidth, int srcHeight)
+        {
+            var desc = source.Description;
+            desc.Width = (uint)srcWidth;
+            desc.Height = (uint)srcHeight;
+            desc.Usage = ResourceUsage.Default;
+            desc.BindFlags = BindFlags.ShaderResource;
+            desc.CPUAccessFlags = CpuAccessFlags.None;
+            desc.MiscFlags = ResourceOptionFlags.None;
+
+            var dst = device.CreateTexture2D(desc);
+
+            var box = new Box
+            {
+                Left = srcX,
+                Top = srcY,
+                Front = 0,
+                Right = (srcX + srcWidth),
+                Bottom = (srcY + srcHeight),
+                Back = 1
+            };
+
+            device.ImmediateContext.CopySubresourceRegion(
+                dst, 0, 0, 0, 0,
+                source, 0,
+                box);
+
+            return dst;
         }
 
         public void Dispose()

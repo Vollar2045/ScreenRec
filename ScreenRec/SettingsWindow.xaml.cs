@@ -5,8 +5,7 @@ namespace ScreenRec
     public partial class SettingsWindow : Window
     {
         private readonly AppSettings _workingCopy;
-
-        public AppSettings Result { get; private set; }
+        public AppSettings WorkingCopy => _workingCopy;
 
         // Временные координаты области (пока пользователь не нажал ОК)
         private int _tempRegionX = 0;
@@ -17,10 +16,7 @@ namespace ScreenRec
         public SettingsWindow(AppSettings current)
         {
             InitializeComponent();
-
             _workingCopy = current.Clone();
-            Result = current.Clone();
-
             LoadSettingsToUI();
         }
 
@@ -98,7 +94,6 @@ namespace ScreenRec
                 _workingCopy.RegionHeight = 0;
             }
         }
-
         // --- Обработчики вкладки "Видео" ---
 
         private void VideoFullScreen_Checked(object sender, RoutedEventArgs e)
@@ -142,15 +137,14 @@ namespace ScreenRec
         private void OkBtn_Click(object sender, RoutedEventArgs e)
         {
             SaveUIToSettings();
-            Result = _workingCopy;
-            CloseSafely(true);
+            Close();
         }
 
         private void CancelBtn_Click(object sender, RoutedEventArgs e)
         {
-            CloseSafely(false);
+            Close();
         }
-        
+
         private void CloseSafely(bool dialogResult)
         {
             try
