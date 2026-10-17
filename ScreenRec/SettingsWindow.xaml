@@ -52,6 +52,8 @@
                         <ComboBoxItem Content="30 FPS"/>
                         <ComboBoxItem Content="60 FPS"/>
                     </ComboBox>
+                    <CheckBox x:Name="CursorCheckBox" Content="Отображать курсор мыши"
+                    Margin="0,20,0,0" FontWeight="Bold"/>
                 </StackPanel>
             </TabItem>
 

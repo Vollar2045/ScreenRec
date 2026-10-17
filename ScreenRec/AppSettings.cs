@@ -30,6 +30,7 @@
         public int RegionY { get; set; } = 0;
         public int RegionWidth { get; set; } = 0;
         public int RegionHeight { get; set; } = 0;
+        public bool CaptureCursor { get; set; } = true;
         public AppSettings Clone()
         {
             return new AppSettings
@@ -43,7 +44,8 @@
                 RegionX = this.RegionX,
                 RegionY = this.RegionY,
                 RegionWidth = this.RegionWidth,
-                RegionHeight = this.RegionHeight
+                RegionHeight = this.RegionHeight,
+                CaptureCursor = this.CaptureCursor
             };
         }
     }

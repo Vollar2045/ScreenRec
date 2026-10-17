@@ -283,15 +283,20 @@ namespace ScreenRec
 
         private void SettingsBtn_Click(object sender, RoutedEventArgs e)
         {
+            if (_isRecording)
+            {
+                MessageBox.Show("Настройки нельзя менять во время записи!",
+                    "Запись активна", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             var settingsWindow = new SettingsWindow(_settings) { Owner = this };
             settingsWindow.ShowDialog();
 
             _settings = settingsWindow.WorkingCopy;
 
             StatusText.Text = $"Настройки обновлены. Звук: {_settings.AudioMode}";
-        }
-
-        // --- Управление записью ---
+        }        
 
         private void RecordBtn_Click(object sender, RoutedEventArgs e)
         {
@@ -343,10 +348,6 @@ namespace ScreenRec
                 int fps = _settings.Fps;
                 if (fps <= 0) fps = 30;
                 _frameDuration = 10_000_000L / fps;
-
-                System.Diagnostics.Debug.WriteLine($"StartRecording: FPS={fps}, _frameDuration={_frameDuration}, " +
-                    $"Region=({_settings.RegionX},{_settings.RegionY},{_settings.RegionWidth}x{_settings.RegionHeight}), " +
-                    $"Size={_videoWidth}x{_videoHeight}");
 
                 using (var attributes = MediaFactory.MFCreateAttributes(1))
                 {
@@ -459,7 +460,15 @@ namespace ScreenRec
 
                 if (_session != null)
                 {
-                    try { _session.IsBorderRequired = true; } catch { }
+                    try
+                    {
+                        _session.IsCursorCaptureEnabled = _settings.CaptureCursor;
+                        System.Diagnostics.Debug.WriteLine($"Курсор: {_settings.CaptureCursor}");
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"IsCursorCaptureEnabled не поддерживается: {ex.Message}");
+                    }
                 }
             }
             catch (Exception ex)

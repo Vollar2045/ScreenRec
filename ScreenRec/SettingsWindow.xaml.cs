@@ -55,6 +55,7 @@ namespace ScreenRec
                 RegionInfoText.Text = "Область не выбрана";
             }
             FpsCombo.SelectedIndex = _workingCopy.Fps == 60 ? 1 : 0;
+            CursorCheckBox.IsChecked = _workingCopy.CaptureCursor;
         }
 
         private void SaveUIToSettings()
@@ -95,6 +96,7 @@ namespace ScreenRec
                 _workingCopy.RegionHeight = 0;
             }
             _workingCopy.Fps = FpsCombo.SelectedIndex == 1 ? 60 : 30;
+            _workingCopy.CaptureCursor = CursorCheckBox.IsChecked == true;
         }
         // --- Обработчики вкладки "Видео" ---
 
